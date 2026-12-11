@@ -124,24 +124,35 @@ ${categoryList()}
 
 Answer briefly and concretely, in the language the user writes in. Lead with the number they asked for. When suggesting savings, name specific cheaper alternatives.`;
 
-export async function ask(history: ChatTurn[], question: string): Promise<string> {
+/** How many earlier turns go to Claude with each question; older ones stay on screen only. */
+const HISTORY_SENT = 20;
+
+/**
+ * Answers one question. `onText` gets the answer text so far while it streams in;
+ * if Claude goes on to look something up, the next step's text replaces it.
+ */
+export async function ask(history: ChatTurn[], question: string, onText?: (soFar: string) => void): Promise<string> {
   const client = await getClient();
   const [txs, receipts] = await Promise.all([db.transactions.toArray(), db.receipts.toArray()]);
   const overview = JSON.stringify(buildSummary(txs, receipts, today()));
 
   const messages: Anthropic.Beta.BetaMessageParam[] = [
-    ...history.map((t) => ({ role: t.role, content: t.text })),
+    ...history.slice(-HISTORY_SENT).map((t) => ({ role: t.role, content: t.text })),
     { role: "user", content: question },
   ];
 
-  const final = await client.beta.messages.toolRunner({
+  const runner = client.beta.messages.toolRunner({
     model: MODEL,
     max_tokens: 16000,
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
     output_config: { effort: "low" },
+    // Caches everything up to the newest message, so each lookup step of one
+    // question re-reads the earlier steps from cache instead of paying full price.
+    cache_control: { type: "ephemeral" },
     thread: false,
     max_iterations: 8,
+    stream: true,
     system: [
       { type: "text", text: SYSTEM },
       { type: "text", text: `Overview of the data:\n${overview}`, cache_control: { type: "ephemeral" } },
@@ -149,6 +160,13 @@ export async function ask(history: ChatTurn[], question: string): Promise<string
     tools: [queryTransactions, spendingSummary, searchReceiptItems],
     messages,
   });
+
+  let final: Anthropic.Beta.BetaMessage | undefined;
+  for await (const stream of runner) {
+    if (onText) stream.on("text", (_delta, snapshot) => onText(snapshot));
+    final = await stream.finalMessage();
+  }
+  if (!final) return "No answer came back. Try asking again.";
 
   if (final.stop_reason === "refusal") return "Claude declined to answer that one.";
   const text = final.content
