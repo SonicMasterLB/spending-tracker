@@ -1,0 +1,54 @@
+# Spending
+
+A personal spending tracker that installs on an Android phone as an app. It reads NLB Serbia statement PDFs and photos of shop receipts with Claude, sorts spending into categories, shows daily, weekly, monthly and yearly reports, suggests what to cut, and answers questions about your own data.
+
+All data stays on the phone (browser storage). The only thing that leaves it is what you send to Claude: a statement, a receipt photo, a spending summary or a chat question.
+
+## What it does
+
+- **NLB statements.** Pick or share the monthly PDF from NLB Klik. Claude reads every row, then the app checks its reading against the bank's own numbers: opening balance + money in − money out must equal the closing balance, and every row's running balance (Saldo) must follow from the row before. A misread digit or a skipped row shows up as "Doesn't add up", with the bad rows marked. Importing the same statement twice adds nothing.
+- **Receipts.** Take a photo. Claude reads the shop, date, total, payment method and each item (Cyrillic or Latin). A card receipt is matched to its bank row (same amount, within 4 days) so it counts once, whichever arrives first. Cash receipts count as spending; ATM withdrawals don't.
+- **Categories.** Claude guesses; you correct. Change a category once and that merchant goes there from then on.
+- **Reports.** Day, week, month and year views with a per-day (or per-month) chart, where the money went, top places, and a comparison with your usual level at the same point in the period.
+- **Suggestions.** Rule-based tips (categories running high, frequent small purchases, recurring charges) plus on-demand suggestions from Claude with concrete cheaper alternatives.
+- **Ask.** Chat with Claude about your spending. Claude looks up the numbers itself with read-only tools over your data; it never gets the full history in one go.
+- **Backup.** Export and restore everything (including receipt photos) as one JSON file. The API key is never included.
+
+## Setup
+
+### 1. Claude API key
+
+1. On claude.ai, go to **Settings → Billing** and claim the Max plan's monthly API credit into a Console organization.
+2. In that organization on [console.anthropic.com](https://console.anthropic.com), create an API key.
+3. Optional but sensible: set a monthly spend limit for the organization so nothing can go past the free credit.
+
+The key is entered in the app's Settings screen and stored only on the phone.
+
+### 2. Host it (free)
+
+The app is a static site, so any static host works. With Vercel:
+
+1. Sign in at [vercel.com](https://vercel.com) with GitHub.
+2. **Add New → Project**, import `spending-tracker`. Vercel detects Vite; keep the defaults (build `npm run build`, output `dist`).
+3. Deploy. Every push to `main` redeploys automatically.
+
+The site's address is public, but anyone opening it gets an empty app: your data and key live only on your phone.
+
+### 3. Install on the phone
+
+Open the site in Chrome on the phone, then **⋮ → Add to Home screen → Install**. After that it opens like a normal app, works offline for viewing, and shows up in Android's share menu for PDFs and images.
+
+## Development
+
+```
+npm install
+npm run dev      # local server, also reachable from the phone on the same Wi-Fi
+npm test         # unit tests
+npm run build    # type-check and production build into dist/
+```
+
+Stack: Vite, React, TypeScript, Dexie (IndexedDB), vite-plugin-pwa, and the Anthropic TypeScript SDK called directly from the browser with the user's own key. Model: Claude Opus 5.5, with the API's server-side refusal fallback turned on.
+
+## Costs
+
+Each statement, receipt, suggestion refresh or chat question is one or a few API calls. Typical personal use should stay well inside the $100 monthly credit, but this is an estimate, not a measurement: the Console's usage page shows the real figure.
