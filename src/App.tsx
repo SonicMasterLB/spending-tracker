@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useBackLayer } from "./lib/back";
 import Overview from "./pages/Overview";
 import Activity from "./pages/Activity";
 import Add from "./pages/Add";
@@ -35,6 +36,9 @@ async function takeSharedFiles(): Promise<File[]> {
 export default function App() {
   const [tab, setTab] = useState<Tab>("overview");
   const [shared, setShared] = useState<File | null>(null);
+
+  // Back from any other tab returns to the Overview before it leaves the app.
+  useBackLayer(tab !== "overview", () => setTab("overview"));
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);

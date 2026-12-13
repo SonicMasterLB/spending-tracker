@@ -99,10 +99,14 @@ ${categoryList()}
 export async function extractStatement(pdf: Blob): Promise<ExtractedStatement> {
   const client = await getClient();
   const data = await blobToBase64(pdf);
-  const msg = await client.beta.messages.parse({
+  // A month of rows can be a long answer. The SDK refuses a non-streaming
+  // request this large (it could outlast the HTTP timeout), so stream it and
+  // take the finished message.
+  const stream = client.beta.messages.stream({
     model: MODEL,
-    max_tokens: 32000,
-    ...FALLBACK,
+    max_tokens: 64000,
+    betas: [...FALLBACK.betas, "structured-outputs-2025-12-15"],
+    fallbacks: FALLBACK.fallbacks,
     output_config: { effort: "medium", format: betaZodOutputFormat(StatementSchema) },
     messages: [
       {
@@ -114,6 +118,7 @@ export async function extractStatement(pdf: Blob): Promise<ExtractedStatement> {
       },
     ],
   });
+  const msg = await stream.finalMessage();
   checkRefusal(msg);
   const out = msg.parsed_output;
   if (!out) throw new Error("Claude's answer couldn't be read. Try again.");
@@ -229,7 +234,7 @@ export async function getSuggestions(summary: unknown): Promise<Suggestion[]> {
     ...FALLBACK,
     output_config: { effort: "medium", format: betaZodOutputFormat(SuggestionsSchema) },
     system:
-      "You help one person in Serbia spend less without making life worse. Base every suggestion on their actual numbers. Prefer specific swaps available in Serbia (store brands, cheaper chains, cheaper plans, cooking instead of delivery) over generic advice. Never invent spending they don't have. Amounts are in RSD.",
+      "You help one person in Serbia spend less without making life worse. Base every suggestion on their actual numbers. Prefer specific swaps available in Serbia (store brands, cheaper chains, cheaper plans, cooking instead of delivery) over generic advice. Never invent spending they don't have. If they set budgets, say which ones are at risk. Don't suggest cancelling something they already cancelled. Amounts are in RSD.",
     messages: [
       {
         role: "user",
@@ -239,4 +244,29 @@ export async function getSuggestions(summary: unknown): Promise<Suggestion[]> {
   });
   checkRefusal(msg);
   return msg.parsed_output?.suggestions ?? [];
+}
+
+// ------------------------------------------------------------------- reports
+
+const REPORT_SYSTEM = `You write short spending reports for one person in Serbia, using only the numbers you are given. Plain text: no Markdown, headings or bullet symbols. At most 3 short paragraphs and about 120 words: what the period cost and how that compares with usual, what stood out (categories, places, budgets, recurring charges), and one concrete thing to do in the next period. Write amounts like "12.345 RSD". Don't invent numbers, and don't call a period in progress finished.`;
+
+/** A few sentences on one day, week, month or year, from the same figures the Overview shows. */
+export async function writeReport(periodLabel: string, data: unknown): Promise<string> {
+  const client = await getClient();
+  const msg = await client.beta.messages.create({
+    model: MODEL,
+    max_tokens: 8000,
+    ...FALLBACK,
+    output_config: { effort: "low" },
+    system: REPORT_SYSTEM,
+    messages: [{ role: "user", content: `Report for ${periodLabel}:\n${JSON.stringify(data)}` }],
+  });
+  checkRefusal(msg);
+  const text = msg.content
+    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+    .map((b) => b.text)
+    .join("\n")
+    .trim();
+  if (!text) throw new Error("No report came back. Try again.");
+  return text;
 }

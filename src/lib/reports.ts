@@ -69,6 +69,8 @@ export interface PeriodReport {
   /** What a typical period cost before this one (pro-rated while this one is in progress). */
   baseline: number | null;
   baselineLabel: string;
+  /** The same comparison per category id (pro-rated like baseline); null when there's no history. */
+  categoryBaseline: Record<string, number> | null;
   /** Where the period is heading at the current pace; null when it can't be judged. */
   projected: number | null;
   categories: Slice[];
@@ -122,12 +124,14 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
   let baseline: number | null = null;
   let baselineLabel = "";
   let series: Slice[];
+  // The stretch of history the baseline averages over, and how many periods it holds.
+  let base: { from: string; to: string; periods: number } | null = null;
 
   if (period === "day") {
     from = to = anchor;
     const start = addDays(anchor, -30);
     if (covered(all, start)) {
-      baseline = round2(totalSpend(inRange(all, start, addDays(anchor, -1))) / 30);
+      base = { from: start, to: addDays(anchor, -1), periods: 30 };
       baselineLabel = "your daily average (last 30 days)";
     }
     series = sumDays(inRange(all, addDays(anchor, -13), anchor), addDays(anchor, -13), anchor);
@@ -136,7 +140,7 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
     to = addDays(from, 6);
     const start = addDays(from, -28);
     if (covered(all, start)) {
-      baseline = round2(totalSpend(inRange(all, start, addDays(from, -1))) / 4);
+      base = { from: start, to: addDays(from, -1), periods: 4 };
       baselineLabel = "your weekly average (previous 4 weeks)";
     }
     series = sumDays(inRange(all, from, to), from, to);
@@ -145,7 +149,7 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
     to = addDays(`${addMonths(monthKey(anchor), 1)}-01`, -1);
     const start = `${addMonths(monthKey(anchor), -3)}-01`;
     if (covered(all, start)) {
-      baseline = round2(totalSpend(inRange(all, start, addDays(from, -1))) / 3);
+      base = { from: start, to: addDays(from, -1), periods: 3 };
       baselineLabel = "your monthly average (previous 3 months)";
     }
     series = sumDays(inRange(all, from, to), from, to);
@@ -157,7 +161,7 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
     if (covered(all, prevFrom)) {
       // Same span of last year, so a year in progress is compared fairly.
       const prevTo = `${Number(y) - 1}${(todayStr < to ? todayStr : to).slice(4)}`;
-      baseline = totalSpend(inRange(all, prevFrom, prevTo));
+      base = { from: prevFrom, to: prevTo, periods: 1 };
       baselineLabel = "the same period last year";
     }
     series = sumMonths(inRange(all, from, to), `${y}-01`, `${y}-12`);
@@ -169,9 +173,17 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
   // Mid-week or mid-month, compare with a typical period at the same point,
   // not with a whole one.
   const share = elapsedShare({ from, to }, todayStr);
-  if ((period === "week" || period === "month") && share > 0 && share < 1 && baseline != null) {
-    baseline = round2(baseline * share);
+  let factor = 1;
+  if ((period === "week" || period === "month") && share > 0 && share < 1 && base) {
+    factor = share;
     baselineLabel = `a typical ${period} at this point`;
+  }
+  let categoryBaseline: Record<string, number> | null = null;
+  if (base) {
+    const history = inRange(all, base.from, base.to);
+    const scale = factor / base.periods;
+    baseline = round2(totalSpend(history) * scale);
+    categoryBaseline = Object.fromEntries(byCategory(history).map((s) => [s.key, round2(s.value * scale)]));
   }
   // Project only when the data covers the whole period so far.
   const projected = period !== "day" && share > 0 && share < 1 && covered(all, from) ? round2(total / share) : null;
@@ -184,6 +196,7 @@ export function periodReport(all: Transaction[], period: Period, anchor: string,
     income: income(txs),
     baseline,
     baselineLabel,
+    categoryBaseline,
     projected,
     categories: byCategory(txs),
     merchants: byMerchant(txs),
