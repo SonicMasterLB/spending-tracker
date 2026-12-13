@@ -3,3 +3,8 @@ dist
 dev-dist
 *.local
 .env*
+e2e-shots
+vitest.json
+tsc.log
+build.log
+preview.log

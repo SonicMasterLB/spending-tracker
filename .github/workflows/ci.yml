@@ -11,11 +11,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -33,7 +33,9 @@ jobs:
           fi
 
       - name: Unit tests
-        run: npx vitest run --reporter=default --reporter=github-actions
+        run: |
+          npx vitest run --reporter=default --reporter=github-actions --reporter=json --outputFile.json=vitest.json
+          node -e 'const r=require("./vitest.json"); console.log(`::notice title=Unit tests::${r.numPassedTests} of ${r.numTotalTests} passed in ${r.numTotalTestSuites} suites`)'
 
       - name: Build
         run: |
@@ -43,3 +45,24 @@ jobs:
             exit 1
           fi
           tail -n 15 build.log
+
+      # A phone-sized run through the built app (scripts/e2e-mobile.mjs).
+      # Playwright is installed only here, so it isn't a project dependency.
+      - name: Install Playwright
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1
+          npx playwright install --with-deps chromium
+
+      - name: Mobile smoke test
+        run: |
+          npx vite preview --port 4173 --strictPort > preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4173/ > /dev/null && break; sleep 1; done
+          node scripts/e2e-mobile.mjs
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-screenshots
+          path: e2e-shots/
+          if-no-files-found: ignore
