@@ -54,6 +54,9 @@ jobs:
           npx playwright install --with-deps chromium
 
       - name: Mobile smoke test
+        env:
+          # Screens as notices only when the commit message asks for them.
+          E2E_INLINE: ${{ contains(github.event.head_commit.message, '[inline-shots]') && '1' || '0' }}
         run: |
           npx vite preview --port 4173 --strictPort > preview.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:4173/ > /dev/null && break; sleep 1; done

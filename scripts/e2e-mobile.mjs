@@ -104,8 +104,23 @@ async function checkWidth(page, label) {
   if (r.offenders.length || r.scroll > r.w + 1) fail(`${label}: wider than the ${r.w}px screen (page ${r.scroll}px): ${r.offenders.join("; ")}`);
 }
 
+// With E2E_INLINE=1, small JPEGs of the screen are also printed as notices,
+// so they can be read back from the check run without downloading artifacts.
+const INLINE = process.env.E2E_INLINE === "1";
+const inline = [];
+
 async function shot(page, name) {
   await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
+  if (INLINE) inline.push([name, (await page.screenshot({ type: "jpeg", quality: 40, scale: "css" })).toString("base64")]);
+}
+
+/** A viewport shot with `selector` scrolled to the top of the screen. */
+async function shotAt(page, name, selector) {
+  if (!INLINE) return;
+  await page.locator(selector).first().evaluate((el) => el.scrollIntoView({ block: "start" }));
+  await page.waitForTimeout(150);
+  inline.push([name, (await page.screenshot({ type: "jpeg", quality: 40, scale: "css" })).toString("base64")]);
+  await page.evaluate(() => window.scrollTo(0, 0));
 }
 
 async function step(name, fn) {
@@ -165,6 +180,9 @@ await step("Budgets", async () => {
   notes.push(`${await page.locator(".budgets li").count()} budget rows`);
   await checkWidth(page, "Overview with budgets");
   await shot(page, "overview-month-budgets");
+  await shotAt(page, "month-budgets", ".budgets");
+  await shotAt(page, "month-categories", ".rank.selectable");
+  await shotAt(page, "month-recurring", "h3:text('Recurring charges')");
 });
 
 await step("Drill-down and back", async () => {
@@ -225,6 +243,14 @@ await step("Add by hand", async () => {
   const amount = await page.locator(".tx-list li", { hasText: "Frizer" }).first().locator(".num").textContent();
   if (!amount?.includes("1.200")) fail(`Manual entry of "1.200" saved as ${amount}`);
 });
+
+if (INLINE) {
+  const wanted = ["overview-month", "month-budgets", "month-categories", "month-recurring", "budget-sheet", "drill-down", "transaction-sheet", "activity", "settings", "overview-day"];
+  for (const name of wanted) {
+    const b64 = inline.find(([n]) => n === name)?.[1];
+    if (b64) console.log(`::notice title=shot ${name} (${b64.length})::${b64}`);
+  }
+}
 
 if (pageErrors.length) fail(`Errors in the page: ${[...new Set(pageErrors)].slice(0, 3).join(" | ")}`);
 

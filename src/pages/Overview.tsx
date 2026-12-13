@@ -69,7 +69,8 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
   const [error, setError] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
   const [reportError, setReportError] = useState("");
-  const [drill, setDrill] = useState<{ title: string; subtitle: string; txs: Transaction[] } | null>(null);
+  // What the open drill-down shows; its transactions are looked up on every render so edits show at once.
+  const [drill, setDrill] = useState<{ kind: "category" | "merchant"; key: string; title: string } | null>(null);
   const [subKey, setSubKey] = useState<string | null>(null);
   const [editBudgets, setEditBudgets] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
@@ -162,22 +163,13 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
     }
   }
 
-  function drillCategory(id: string) {
-    setDrill({
-      title: category(id).name,
-      subtitle: title(period, report!.from, report!.to),
-      txs: report!.transactions.filter((t) => t.categoryId === id),
-    });
-  }
-
-  function drillMerchant(name: string) {
-    const key = merchantKey(name);
-    setDrill({
-      title: name,
-      subtitle: title(period, report!.from, report!.to),
-      txs: report!.transactions.filter((t) => merchantKey(t.merchant) === key),
-    });
-  }
+  const drillCategory = (id: string) => setDrill({ kind: "category", key: id, title: category(id).name });
+  const drillMerchant = (name: string) => setDrill({ kind: "merchant", key: merchantKey(name), title: name });
+  const drillTxs: Transaction[] = !drill
+    ? []
+    : drill.kind === "category"
+      ? report.transactions.filter((t) => t.categoryId === drill.key)
+      : report.transactions.filter((t) => merchantKey(t.merchant) === drill.key);
 
   return (
     <section className="page">
@@ -412,7 +404,9 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
         </div>
       )}
 
-      {drill && <DrillSheet title={drill.title} subtitle={drill.subtitle} txs={drill.txs} onClose={() => setDrill(null)} />}
+      {drill && (
+        <DrillSheet title={drill.title} subtitle={title(period, report.from, report.to)} txs={drillTxs} onClose={() => setDrill(null)} />
+      )}
       {openSub && <SubscriptionSheet sub={openSub} status={subStatus?.[openSub.key]} onClose={() => setSubKey(null)} />}
       {editBudgets && <BudgetSheet onClose={() => setEditBudgets(false)} />}
     </section>
