@@ -4,7 +4,7 @@
 // checks that nothing is wider than the screen, that the back button closes
 // sheets instead of leaving the app, and that the main flows work.
 // Failures are printed as GitHub annotations. Screenshots go to e2e-shots/.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright";
 
 const BASE = process.env.E2E_URL ?? "http://localhost:4173/";
@@ -111,7 +111,7 @@ const inline = [];
 
 async function shot(page, name) {
   await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
-  if (INLINE) inline.push([name, (await page.screenshot({ type: "jpeg", quality: 40, scale: "css" })).toString("base64")]);
+  if (INLINE) inline.push([name, (await page.screenshot({ type: "jpeg", quality: 25, scale: "css" })).toString("base64")]);
 }
 
 /** A viewport shot with `selector` scrolled to the top of the screen. */
@@ -119,7 +119,7 @@ async function shotAt(page, name, selector) {
   if (!INLINE) return;
   await page.locator(selector).first().evaluate((el) => el.scrollIntoView({ block: "start" }));
   await page.waitForTimeout(150);
-  inline.push([name, (await page.screenshot({ type: "jpeg", quality: 40, scale: "css" })).toString("base64")]);
+  inline.push([name, (await page.screenshot({ type: "jpeg", quality: 25, scale: "css" })).toString("base64")]);
   await page.evaluate(() => window.scrollTo(0, 0));
 }
 
@@ -245,11 +245,8 @@ await step("Add by hand", async () => {
 });
 
 if (INLINE) {
-  const wanted = ["overview-month", "month-budgets", "month-categories", "month-recurring", "budget-sheet", "drill-down", "transaction-sheet", "activity", "settings", "overview-day"];
-  for (const name of wanted) {
-    const b64 = inline.find(([n]) => n === name)?.[1];
-    if (b64) console.log(`::notice title=shot ${name} (${b64.length})::${b64}`);
-  }
+  const wanted = (process.env.E2E_INLINE_SHOTS ?? "month-budgets,month-categories,month-recurring,budget-sheet,transaction-sheet,drill-down").split(",");
+  writeFileSync("e2e-inline.json", JSON.stringify(wanted.map((n) => inline.find(([m]) => m === n)).filter(Boolean)));
 }
 
 if (pageErrors.length) fail(`Errors in the page: ${[...new Set(pageErrors)].slice(0, 3).join(" | ")}`);

@@ -8,3 +8,4 @@ vitest.json
 tsc.log
 build.log
 preview.log
+e2e-inline.json
