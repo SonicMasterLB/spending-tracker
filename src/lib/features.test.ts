@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Transaction } from "../db";
 import { budgetStatus, monthlyAverages, suggestBudgets } from "./budgets";
 import { addMonthsToDate, classifySubscriptions, detectSubscriptions, localTips } from "./insights";
-import { parseAmount } from "./money";
+import { parseAmount, round2 } from "./money";
 import { periodReport } from "./reports";
 
 let nextId = 1;
@@ -150,5 +150,43 @@ describe("parseAmount", () => {
     expect(parseAmount("1,299.50")).toBe(1299.5);
     expect(parseAmount("")).toBeNaN();
     expect(parseAmount("abc")).toBeNaN();
+  });
+});
+
+describe("budgets with bills and subscriptions", () => {
+  const months = ["2026-09", "2026-10", "2026-11", "2026-12"];
+  const data = [
+    ...months.map((m) => tx({ date: `${m}-01`, amount: -699, merchant: "Spotify", categoryId: "subscriptions" })),
+    ...months.map((m) => tx({ date: `${m}-12`, amount: -1299, merchant: "Netflix", categoryId: "subscriptions" })),
+    ...months.slice(0, 3).map((m) => tx({ date: `${m}-20`, amount: -3890, merchant: "Yettel", categoryId: "utilities" })),
+    tx({ date: "2026-12-05", amount: -6000 }),
+  ];
+  const today = "2026-12-13";
+
+  it("doesn't read bills as a daily pace, and counts the ones still to come", () => {
+    const recurring = detectSubscriptions(data, today);
+    const lines = budgetStatus(data, { total: 30000, categories: { subscriptions: 2000, utilities: 4000 } }, "2026-12", today, recurring);
+    const subs = lines.find((l) => l.key === "subscriptions")!;
+    expect(subs.spent).toBe(1998);
+    expect(subs.state).toBe("ok");
+    expect(subs.perDay).toBeNull();
+    const util = lines.find((l) => l.key === "utilities")!;
+    expect(util.upcoming).toBe(3890);
+    expect(util.projected).toBe(3890);
+    expect(util.state).toBe("ok");
+    const total = lines.find((l) => l.key === "total")!;
+    // 7.998 spent so far: 1.998 in subscriptions, 6.000 day-to-day. Yettel's 3.890 is still due.
+    expect(total.upcoming).toBe(3890);
+    expect(total.projected).toBe(round2(7998 + 6000 * (31 / 13 - 1) + 3890));
+    expect(total.perDay).toBe(round2((30000 - 7998 - 3890) / 19));
+  });
+
+  it("several budgets running fast make one tip", () => {
+    const fast = [
+      tx({ date: "2026-12-02", amount: -4000, categoryId: "dining", merchant: "Kafana" }),
+      tx({ date: "2026-12-03", amount: -4000, categoryId: "delivery", merchant: "Wolt" }),
+    ];
+    const tips = localTips(fast, "2026-12-10", { budgets: { total: null, categories: { dining: 10000, delivery: 10000 } } });
+    expect(tips[0].title).toBe("2 budgets are on pace to run over");
   });
 });

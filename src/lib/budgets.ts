@@ -1,8 +1,8 @@
-import type { Transaction } from "../db";
-import { CATEGORIES, category } from "./categories";
+import { merchantKey, type Transaction } from "../db";
+import { CATEGORIES, category, isFixedCost } from "./categories";
 import { addDays, addMonths, daysBetween, monthKey } from "./dates";
 import { round2 } from "./money";
-import { byCategory, elapsedShare, inRange, totalSpend } from "./reports";
+import { byCategory, elapsedShare, inRange, spendValue, totalSpend } from "./reports";
 
 /** Monthly limits in RSD. Stored in settings under "budgets". */
 export interface Budgets {
@@ -28,43 +28,126 @@ export interface BudgetLine {
   spent: number;
   /** Where the month ends at the current pace; null once the month is over or too early to tell. */
   projected: number | null;
-  /** What can still be spent each remaining day (today included); null when nothing is left or the month is over. */
+  /**
+   * What can still be spent each remaining day (today included), after the
+   * recurring charges still to come; null for bills, when nothing is left or
+   * the month is over.
+   */
   perDay: number | null;
+  /** Recurring charges expected later this month. */
+  upcoming: number;
   state: BudgetState;
+}
+
+/** A charge expected to repeat, as detectSubscriptions finds it. */
+export interface Recurring {
+  key: string;
+  categoryId: string;
+  amount: number;
+  nextDate: string;
 }
 
 export function monthBounds(month: string): { from: string; to: string } {
   return { from: `${month}-01`, to: addDays(`${addMonths(month, 1)}-01`, -1) };
 }
 
-function line(key: string, label: string, limit: number, spent: number, month: string, todayStr: string): BudgetLine {
+interface LineInput {
+  key: string;
+  label: string;
+  limit: number;
+  /** Everything spent so far this month. */
+  spent: number;
+  /** The part of spent that came from recurring charges. */
+  recurringSpent: number;
+  /** Recurring charges still expected this month. */
+  upcoming: number;
+  /** Bills only: nothing to spread over the days. */
+  fixed: boolean;
+}
+
+function line(x: LineInput, month: string, todayStr: string): BudgetLine {
   const { from, to } = monthBounds(month);
   const share = elapsedShare({ from, to }, todayStr);
   const inProgress = share > 0 && share < 1;
-  // A projection from the first few days says more about rent day than about the month.
-  const projected = inProgress && share >= 0.2 ? round2(spent / share) : null;
+  // Day-to-day spending keeps its pace; recurring charges come once, and the
+  // ones still due are added as they are. A projection from the first few
+  // days says more about rent day than about the month.
+  const variable = x.fixed ? 0 : Math.max(0, x.spent - x.recurringSpent);
+  const projected = inProgress && share >= 0.2 ? round2(x.spent + variable * (1 / share - 1) + x.upcoming) : null;
   const daysLeft = inProgress ? daysBetween(todayStr, to) + 1 : 0;
-  const perDay = inProgress && spent < limit ? round2((limit - spent) / daysLeft) : null;
+  const free = x.limit - x.spent - x.upcoming;
+  const perDay = inProgress && !x.fixed && free / daysLeft >= 1 ? round2(free / daysLeft) : null;
 
   let state: BudgetState = "ok";
-  if (spent > limit) state = "over";
-  else if (spent >= limit * 0.9 || (projected != null && projected > limit * 1.05)) state = "warn";
+  if (x.spent > x.limit) state = "over";
+  else if (x.fixed ? projected != null && projected > x.limit : x.spent >= x.limit * 0.9 || (projected != null && projected > x.limit * 1.05))
+    state = "warn";
 
-  return { key, label, limit, spent: round2(spent), projected, perDay, state };
+  return { key: x.key, label: x.label, limit: x.limit, spent: round2(x.spent), projected, perDay, upcoming: round2(x.upcoming), state };
 }
 
-/** Progress against each budget for one month (YYYY-MM). The overall budget comes first. */
-export function budgetStatus(txs: Transaction[], budgets: Budgets, month: string, todayStr: string): BudgetLine[] {
+/**
+ * Progress against each budget for one month (YYYY-MM). The overall budget
+ * comes first. Pass the detected recurring charges so bills aren't read as a
+ * daily pace.
+ */
+export function budgetStatus(
+  txs: Transaction[],
+  budgets: Budgets,
+  month: string,
+  todayStr: string,
+  recurring: Recurring[] = [],
+): BudgetLine[] {
   const { from, to } = monthBounds(month);
   const monthTx = inRange(txs, from, to);
   const spentBy = new Map(byCategory(monthTx).map((s) => [s.key, s.value]));
+  const recurringKeys = new Set(recurring.map((r) => r.key));
+  const recurringBy = new Map<string, number>();
+  for (const t of monthTx) {
+    if (!recurringKeys.has(merchantKey(t.merchant))) continue;
+    recurringBy.set(t.categoryId, (recurringBy.get(t.categoryId) ?? 0) + spendValue(t));
+  }
+  // Due later this month (or due earlier but not on a statement yet).
+  const due = recurring.filter((r) => r.nextDate >= from && r.nextDate <= to && month >= monthKey(todayStr));
+  const upcomingBy = new Map<string, number>();
+  for (const r of due) upcomingBy.set(r.categoryId, (upcomingBy.get(r.categoryId) ?? 0) + r.amount);
+  const sum = (m: Map<string, number>) => [...m.values()].reduce((a, b) => a + b, 0);
+
   const out: BudgetLine[] = [];
   if (budgets.total != null && budgets.total > 0) {
-    out.push(line("total", "All spending", budgets.total, totalSpend(monthTx), month, todayStr));
+    out.push(
+      line(
+        {
+          key: "total",
+          label: "All spending",
+          limit: budgets.total,
+          spent: totalSpend(monthTx),
+          recurringSpent: sum(recurringBy),
+          upcoming: sum(upcomingBy),
+          fixed: false,
+        },
+        month,
+        todayStr,
+      ),
+    );
   }
   const cats = Object.entries(budgets.categories)
     .filter(([, limit]) => limit > 0)
-    .map(([id, limit]) => line(id, category(id).name, limit, spentBy.get(id) ?? 0, month, todayStr))
+    .map(([id, limit]) =>
+      line(
+        {
+          key: id,
+          label: category(id).name,
+          limit,
+          spent: spentBy.get(id) ?? 0,
+          recurringSpent: recurringBy.get(id) ?? 0,
+          upcoming: upcomingBy.get(id) ?? 0,
+          fixed: isFixedCost(id),
+        },
+        month,
+        todayStr,
+      ),
+    )
     // Closest to (or furthest past) its limit first.
     .sort((a, b) => b.spent / b.limit - a.spent / a.limit);
   return [...out, ...cats];

@@ -1,5 +1,5 @@
 import { merchantKey, type Receipt, type Transaction } from "../db";
-import { budgetStatus, hasBudgets, type Budgets } from "./budgets";
+import { budgetStatus, hasBudgets, type BudgetLine, type Budgets } from "./budgets";
 import { category } from "./categories";
 import { addDays, addMonths, daysBetween, monthKey } from "./dates";
 import { round2 } from "./money";
@@ -144,9 +144,12 @@ export function localTips(txs: Transaction[], todayStr: string, opts: TipOptions
   const prev90 = inRange(txs, addDays(todayStr, -119), addDays(todayStr, -30));
   const havePrev = txs.some((t) => t.date <= addDays(todayStr, -119));
 
+  const subs = classifySubscriptions(detectSubscriptions(txs, todayStr), opts.subStatus ?? {}, todayStr);
+
   // Budgets you set, for the month in progress.
   if (hasBudgets(opts.budgets)) {
-    for (const b of budgetStatus(txs, opts.budgets, monthKey(todayStr), todayStr)) {
+    const pace: BudgetLine[] = [];
+    for (const b of budgetStatus(txs, opts.budgets, monthKey(todayStr), todayStr, subs.active)) {
       const name = b.key === "total" ? "Monthly budget" : `${b.label} budget`;
       if (b.state === "over") {
         tips.push({
@@ -155,12 +158,22 @@ export function localTips(txs: Transaction[], todayStr: string, opts: TipOptions
           yearly: (b.spent - b.limit) * 12 + 1e6, // a broken budget goes first
         });
       } else if (b.state === "warn" && b.projected != null && b.projected > b.limit) {
-        tips.push({
-          title: `${name} is on pace to run over`,
-          detail: `${n0(b.spent)} of ${n0(b.limit)} RSD used. At this pace the month ends near ${n0(b.projected)} RSD.${b.perDay != null ? ` Keep to about ${n0(b.perDay)} RSD a day to stay inside it.` : ""}`,
-          yearly: (b.projected - b.limit) * 12 + 5e5,
-        });
+        pace.push(b);
       }
+    }
+    if (pace.length === 1) {
+      const b = pace[0];
+      tips.push({
+        title: `${b.key === "total" ? "Monthly budget" : `${b.label} budget`} is on pace to run over`,
+        detail: `${n0(b.spent)} of ${n0(b.limit)} RSD used. At this pace the month ends near ${n0(b.projected!)} RSD.${b.perDay != null ? ` Keep to about ${n0(b.perDay)} RSD a day to stay inside it.` : ""}`,
+        yearly: (b.projected! - b.limit) * 12 + 5e5,
+      });
+    } else if (pace.length > 1) {
+      tips.push({
+        title: `${pace.length} budgets are on pace to run over`,
+        detail: pace.map((b) => `${b.label}: heading for ${n0(b.projected!)} of ${n0(b.limit)} RSD`).join(". ") + ".",
+        yearly: pace.reduce((s, b) => s + (b.projected! - b.limit) * 12, 0) + 5e5,
+      });
     }
   }
 
@@ -201,7 +214,6 @@ export function localTips(txs: Transaction[], todayStr: string, opts: TipOptions
     });
   }
 
-  const subs = classifySubscriptions(detectSubscriptions(txs, todayStr), opts.subStatus ?? {}, todayStr);
   for (const s of subs.stillCharging) {
     tips.push({
       title: `${s.merchant} charged again after you cancelled`,
@@ -266,7 +278,7 @@ export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: 
     ...(subs.cancelled.length ? { cancelledSubscriptions: subs.cancelled.map((s) => s.merchant) } : {}),
     ...(hasBudgets(opts.budgets)
       ? {
-          budgetsThisMonth: budgetStatus(txs, opts.budgets, thisMonth, todayStr).map((b) => ({
+          budgetsThisMonth: budgetStatus(txs, opts.budgets, thisMonth, todayStr, subs.active).map((b) => ({
             budget: b.key,
             limit: b.limit,
             spent: b.spent,

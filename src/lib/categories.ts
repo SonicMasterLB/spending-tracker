@@ -38,6 +38,14 @@ export function category(id: string): Category {
   return byId.get(id) ?? byId.get("other")!;
 }
 
+// Bills and subscriptions arrive once a month on their own day. Spreading them
+// over the month (for pace, per-day amounts or "vs usual") would misread them.
+const FIXED_COSTS = new Set(["subscriptions", "utilities", "fees"]);
+
+export function isFixedCost(categoryId: string): boolean {
+  return FIXED_COSTS.has(categoryId);
+}
+
 export function isSpend(categoryId: string): boolean {
   return category(categoryId).kind === "spend";
 }

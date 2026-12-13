@@ -6,7 +6,7 @@ import { today } from "../lib/dates";
 import { fmt, parseAmount } from "../lib/money";
 import { Sheet } from "./ui";
 
-const show = (n: number | null | undefined) => (n ? String(Math.round(n)) : "");
+const show = (n: number | null | undefined) => (n ? Math.round(n).toLocaleString("sr-Latn-RS") : "");
 
 /** Edit monthly budgets: one overall limit and any number of category limits. */
 export function BudgetSheet({ onClose }: { onClose: () => void }) {

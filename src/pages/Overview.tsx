@@ -8,7 +8,7 @@ import { SubscriptionSheet } from "../components/SubscriptionSheet";
 import { Meter, Segmented, Spinner } from "../components/ui";
 import { db, getSetting, merchantKey, setSetting, type Transaction } from "../db";
 import { budgetStatus, hasBudgets, NO_BUDGETS, type BudgetLine, type Budgets } from "../lib/budgets";
-import { category } from "../lib/categories";
+import { category, isFixedCost } from "../lib/categories";
 import { describeError, getSuggestions, writeReport, type Suggestion } from "../lib/claude";
 import { addDays, addMonths, monthKey, monthLabel, shortDate, today } from "../lib/dates";
 import { buildSummary, classifySubscriptions, detectSubscriptions, localTips, type SubStatusMap } from "../lib/insights";
@@ -85,8 +85,8 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
   // Day and week views show the budget of the month they fall in.
   const budgetMonth = monthKey(period === "year" ? todayStr : anchor);
   const budgetLines = useMemo(
-    () => (txs && hasBudgets(budgets) ? budgetStatus(txs, budgets, budgetMonth, todayStr) : []),
-    [txs, budgets, budgetMonth, todayStr],
+    () => (txs && hasBudgets(budgets) ? budgetStatus(txs, budgets, budgetMonth, todayStr, subs?.active) : []),
+    [txs, budgets, budgetMonth, todayStr, subs],
   );
 
   if (!txs || !report) return null;
@@ -248,7 +248,11 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
         <div className="card">
           <h3>Where it went</h3>
           <RankBars
-            rows={report.categories.map((c) => ({ ...c, sub: changeNote(c.value, report.categoryBaseline?.[c.key]) }))}
+            rows={report.categories.map((c) => ({
+              ...c,
+              // Mid-period, bills that already came out would look like a jump.
+              sub: inProgress && isFixedCost(c.key) ? undefined : changeNote(c.value, report.categoryBaseline?.[c.key]),
+            }))}
             total={report.total}
             onSelect={drillCategory}
           />
@@ -427,9 +431,14 @@ function BudgetRow({ b, onOpen }: { b: BudgetLine; onOpen?: () => void }) {
       <div className={`small ${b.state === "over" ? "error" : b.state === "warn" ? "warn-text" : "muted"}`}>
         {left < 0
           ? `${fmt(-left)} over`
-          : b.perDay != null
-            ? `${fmt(left)} left · about ${fmt(b.perDay)} a day${b.projected != null && b.projected > b.limit ? ` · on pace for ${fmt(b.projected)}` : ""}`
-            : `${fmt(left)} left`}
+          : [
+              `${fmt(left)} left`,
+              b.upcoming > 0 ? `${fmt(b.upcoming)} in bills still to come` : null,
+              b.perDay != null ? `about ${fmt(b.perDay)} a day` : null,
+              b.projected != null && b.projected > b.limit ? `heading for ${fmt(b.projected)}` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
       </div>
     </li>
   );
