@@ -1,0 +1,45 @@
+name: CI
+
+# Every push, on any branch. A pull request shows the result for its latest commit.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # Each failure is also written as an annotation, so it shows on the
+      # pull request next to the code.
+      - name: Type-check
+        run: |
+          if ! npx tsc --noEmit -p . --pretty false > tsc.log 2>&1; then
+            cat tsc.log
+            head -n 40 tsc.log | while IFS= read -r line; do echo "::error title=tsc::$line"; done
+            exit 1
+          fi
+
+      - name: Unit tests
+        run: npx vitest run --reporter=default --reporter=github-actions
+
+      - name: Build
+        run: |
+          if ! npx vite build > build.log 2>&1; then
+            cat build.log
+            tail -n 30 build.log | while IFS= read -r line; do echo "::error title=build::$line"; done
+            exit 1
+          fi
+          tail -n 15 build.log
