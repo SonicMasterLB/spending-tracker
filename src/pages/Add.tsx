@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CategorySelect, Spinner } from "../components/ui";
 import type { PaymentMethod, ReceiptItem } from "../db";
 import { useBackLayer } from "../lib/back";
@@ -7,9 +7,10 @@ import { compressImage, describeError, extractReceipt, extractStatement } from "
 import { monthLabel, shortDate, today } from "../lib/dates";
 import { fmt, parseAmount, round2 } from "../lib/money";
 import { reconcile, rowAmount, transactionRows, type ExtractedStatement } from "../lib/reconcile";
-import { addManual, saveReceipt, saveStatement } from "../lib/store";
+import { parseQr, readQrFromImage, type QrContent } from "../lib/qr";
+import { addManual, categoryForMerchant, findFiscalReceipt, saveReceipt, saveStatement } from "../lib/store";
 
-type Mode = "menu" | "statement" | "receipt" | "manual";
+type Mode = "menu" | "statement" | "receipt" | "manual" | "qr";
 
 /** A receipt line while it's being checked; _k keeps each row's inputs in place when one is removed. */
 type EditItem = ReceiptItem & { _k: number };
@@ -27,6 +28,7 @@ export default function Add({
   const [file, setFile] = useState<File | null>(null);
   const pdfInput = useRef<HTMLInputElement>(null);
   const photoInput = useRef<HTMLInputElement>(null);
+  const qrInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!sharedFile) return;
@@ -40,12 +42,41 @@ export default function Add({
     setMode("menu");
   };
 
+  // No capture attribute, so the phone offers the gallery and files instead of the camera.
+  const qrPicker = () => (
+    <input
+      ref={qrInput}
+      type="file"
+      accept="image/*"
+      hidden
+      onChange={(e) => {
+        const f = e.target.files?.[0];
+        e.target.value = "";
+        if (f) {
+          setFile(f);
+          setMode("qr");
+        }
+      }}
+    />
+  );
+
   // Back from a statement, receipt or form returns to this menu.
   useBackLayer(mode !== "menu", reset);
 
   if (mode === "statement" && file) return <StatementFlow file={file} onCancel={reset} onDone={onDone} />;
   if (mode === "receipt" && file) return <ReceiptFlow file={file} onCancel={reset} onDone={onDone} />;
   if (mode === "manual") return <ManualForm onCancel={reset} onDone={onDone} />;
+  if (mode === "qr" && file)
+    return (
+      <QrFlow
+        file={file}
+        onCancel={reset}
+        onDone={onDone}
+        onPickAnother={() => qrInput.current?.click()}
+        onReadReceipt={() => setMode("receipt")}
+        pickerInput={qrPicker()}
+      />
+    );
 
   return (
     <section className="page">
@@ -57,6 +88,10 @@ export default function Add({
       <button className="action-card" onClick={() => pdfInput.current?.click()}>
         <strong>Import NLB statement</strong>
         <span className="muted">The monthly PDF from NLB Klik. You can also share a PDF to this app from your phone’s share menu.</span>
+      </button>
+      <button className="action-card" onClick={() => qrInput.current?.click()}>
+        <strong>Scan a QR code from the gallery</strong>
+        <span className="muted">Pick a picture or screenshot with a QR code. A fiscal receipt or a bill’s payment slip fills in the amount and date for you.</span>
       </button>
       <button className="action-card" onClick={() => setMode("manual")}>
         <strong>Add by hand</strong>
@@ -78,6 +113,7 @@ export default function Add({
           }
         }}
       />
+      {qrPicker()}
       <input
         ref={pdfInput}
         type="file"
@@ -480,5 +516,326 @@ function ManualForm({ onCancel, onDone }: { onCancel: () => void; onDone: () => 
         </button>
       </div>
     </section>
+  );
+}
+
+// ------------------------------------------------------------------------ QR
+
+const INVOICE_NOTE: Record<number, string> = {
+  1: "This is a pro forma receipt, not a purchase, so it isn't saved as spending.",
+  2: "This is a copy of a receipt. If you already saved the original, saving it again counts it twice.",
+  3: "This is a training receipt from a till in test mode, not a purchase, so it isn't saved as spending.",
+  4: "This is an advance payment receipt.",
+};
+
+function QrFlow({
+  file,
+  onCancel,
+  onDone,
+  onPickAnother,
+  onReadReceipt,
+  pickerInput,
+}: {
+  file: File;
+  onCancel: () => void;
+  onDone: () => void;
+  onPickAnother: () => void;
+  onReadReceipt: () => void;
+  pickerInput: ReactNode;
+}) {
+  const [content, setContent] = useState<QrContent | null | undefined>(undefined);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    setContent(undefined);
+    setError("");
+    readQrFromImage(file).then(
+      (raw) => live && setContent(raw == null ? null : parseQr(raw)),
+      () => live && setError("Couldn't open this picture. Try another one."),
+    );
+    return () => {
+      live = false;
+    };
+  }, [file]);
+
+  const page = (body: ReactNode) => (
+    <section className="page">
+      {body}
+      {pickerInput}
+    </section>
+  );
+
+  if (error || content === null)
+    return page(
+      <>
+        <h1>QR code</h1>
+        <p className={error ? "error" : ""}>
+          {error || "No QR code found in this picture. A sharper picture, or a screenshot cropped around the code, usually works."}
+        </p>
+        <div className="row-buttons">
+          <button onClick={onCancel}>Back</button>
+          <button className="primary" onClick={onPickAnother}>
+            Pick another
+          </button>
+        </div>
+      </>,
+    );
+  if (content === undefined) return page(<><h1>QR code</h1><Spinner label="Looking for a QR code…" /></>);
+
+  if (content.kind === "fiscal") return page(<FiscalForm qr={content} onCancel={onCancel} onDone={onDone} onReadReceipt={onReadReceipt} />);
+  if (content.kind === "ips") return page(<SlipForm qr={content} onCancel={onCancel} onDone={onDone} />);
+
+  const value = content.kind === "url" ? content.url : content.text;
+  return page(
+    <>
+      <h1>QR code</h1>
+      <div className="card">
+        {content.kind === "url" ? (
+          <a href={content.url} target="_blank" rel="noopener noreferrer" className="qr-text">
+            {content.url}
+          </a>
+        ) : (
+          <p className="qr-text">{content.text}</p>
+        )}
+      </div>
+      <p className="muted small">This code isn't a receipt or a payment slip, so there's nothing to add to your spending.</p>
+      <div className="row-buttons">
+        <button onClick={onCancel}>Back</button>
+        <CopyButton text={value} />
+      </div>
+    </>,
+  );
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setDone(true);
+        } catch {
+          setDone(false);
+        }
+      }}
+    >
+      {done ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+/** Shop, date, amount, category and payment, shared by the receipt and payment slip forms. */
+function useExpenseFields(init: { merchant: string; date: string | null; amount: number | null; payment: PaymentMethod }) {
+  const [merchant, setMerchant] = useState(init.merchant);
+  const [date, setDate] = useState(init.date ?? today());
+  const [amount, setAmount] = useState(init.amount != null ? String(init.amount).replace(".", ",") : "");
+  const [categoryId, setCategoryId] = useState("other");
+  const [categoryTouched, setCategoryTouched] = useState(false);
+  const [payment, setPayment] = useState<PaymentMethod>(init.payment);
+
+  // A merchant you've categorised before goes to the same category.
+  const lookUpCategory = async (name: string) => {
+    if (categoryTouched || !name.trim()) return;
+    const c = await categoryForMerchant(name);
+    if (c) setCategoryId(c);
+  };
+  useEffect(() => {
+    void lookUpCategory(init.merchant);
+    // Only for the prefilled name; later names are looked up when the field loses focus.
+  }, []);
+
+  const value = parseAmount(amount);
+  const fields = (
+    <div className="form">
+      <label>
+        Shop / payee
+        <input value={merchant} onChange={(e) => setMerchant(e.target.value)} onBlur={() => lookUpCategory(merchant)} placeholder="e.g. Maxi" />
+      </label>
+      <div className="row2">
+        <label>
+          Amount (RSD)
+          <input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        </label>
+        <label>
+          Date
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+        </label>
+      </div>
+      <label>
+        Category
+        <CategorySelect
+          value={categoryId}
+          onChange={(c) => {
+            setCategoryId(c);
+            setCategoryTouched(true);
+          }}
+        />
+      </label>
+      <label>
+        Paid by
+        <select value={payment} onChange={(e) => setPayment(e.target.value as PaymentMethod)}>
+          <option value="card">Card or bank</option>
+          <option value="cash">Cash</option>
+          <option value="unknown">Not sure</option>
+        </select>
+      </label>
+    </div>
+  );
+  return { merchant: merchant.trim(), date, value, categoryId, payment, fields, valid: !!merchant.trim() && value > 0 };
+}
+
+function savedMessage(r: { linkedToBank: boolean }, payment: PaymentMethod) {
+  return r.linkedToBank
+    ? "Matched to the payment already imported from your statement, so it's counted once."
+    : payment === "cash"
+      ? "Saved as cash spending."
+      : "Saved. When the statement with this payment arrives, it will be matched automatically.";
+}
+
+function Saved({ text, onDone }: { text: string; onDone: () => void }) {
+  return (
+    <>
+      <h1>Saved</h1>
+      <p>{text}</p>
+      <button className="primary" onClick={onDone}>
+        See transactions
+      </button>
+    </>
+  );
+}
+
+function FiscalForm({
+  qr,
+  onCancel,
+  onDone,
+  onReadReceipt,
+}: {
+  qr: Extract<QrContent, { kind: "fiscal" }>;
+  onCancel: () => void;
+  onDone: () => void;
+  onReadReceipt: () => void;
+}) {
+  const f = useExpenseFields({ merchant: "", date: qr.date, amount: qr.total, payment: "unknown" });
+  const [already, setAlready] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState("");
+
+  useEffect(() => {
+    findFiscalReceipt(qr.receiptNumber).then((r) => setAlready(r ? `${r.merchant}, ${shortDate(r.date)}` : null));
+  }, [qr.receiptNumber]);
+
+  const refund = qr.transactionType === 1;
+  const notAPurchase = qr.invoiceType === 1 || qr.invoiceType === 3;
+  if (result) return <Saved text={result} onDone={onDone} />;
+
+  async function save() {
+    setSaving(true);
+    setError("");
+    try {
+      if (refund) {
+        await addManual({
+          date: f.date,
+          amount: f.value,
+          merchant: f.merchant,
+          categoryId: f.categoryId,
+          paymentMethod: f.payment === "cash" ? "cash" : "card",
+          note: `Refund, fiscal receipt ${qr.receiptNumber}`,
+        });
+        setResult("Saved as money back.");
+      } else {
+        const r = await saveReceipt({
+          merchant: f.merchant,
+          date: f.date,
+          total: f.value,
+          paymentMethod: f.payment,
+          items: [],
+          categoryId: f.categoryId,
+          fiscalNumber: qr.receiptNumber,
+        });
+        setResult(savedMessage(r, f.payment));
+      }
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <h1>{refund ? "Refund receipt" : "Fiscal receipt"}</h1>
+      <p className="muted small">
+        Receipt {qr.receiptNumber}.{" "}
+        <a href={qr.url} target="_blank" rel="noopener noreferrer">
+          Open it on the tax office site
+        </a>{" "}
+        to see the shop and items.
+      </p>
+      {qr.total == null && <p className="warn-text">The amount couldn't be read from this code. Type it from the receipt.</p>}
+      {qr.invoiceType != null && INVOICE_NOTE[qr.invoiceType] && <p className="warn-text">{INVOICE_NOTE[qr.invoiceType]}</p>}
+      {refund && <p className="warn-text">This is a refund, so it's saved as money back.</p>}
+      {already && <p className="warn-text">You already saved this receipt ({already}).</p>}
+      {f.fields}
+      {error && <p className="error">{error}</p>}
+      <button className="link-button" onClick={onReadReceipt}>
+        Is this a photo of the paper receipt? Let Claude read the shop and items instead.
+      </button>
+      <div className="sticky-actions">
+        <button onClick={onCancel}>Cancel</button>
+        <button className="primary" onClick={save} disabled={saving || !f.valid || !!already || notAPurchase}>
+          {saving ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+function SlipForm({ qr, onCancel, onDone }: { qr: Extract<QrContent, { kind: "ips" }>; onCancel: () => void; onDone: () => void }) {
+  const f = useExpenseFields({ merchant: qr.payee, date: null, amount: qr.amount, payment: "unknown" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState("");
+  if (result) return <Saved text={result} onDone={onDone} />;
+
+  async function save() {
+    setSaving(true);
+    setError("");
+    try {
+      const r = await saveReceipt({
+        merchant: f.merchant,
+        date: f.date,
+        total: f.value,
+        paymentMethod: f.payment,
+        items: qr.purpose ? [{ name: qr.purpose, quantity: 1, unitPrice: f.value, total: f.value, categoryId: f.categoryId }] : [],
+        categoryId: f.categoryId,
+      });
+      setResult(savedMessage(r, f.payment));
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <h1>Bill payment slip</h1>
+      <p className="muted small">
+        {qr.purpose && <>{qr.purpose}. </>}
+        Saving it here only records the spending. It doesn't pay the bill.
+      </p>
+      {qr.amount == null && <p className="warn-text">The slip has no amount. Type it from the bill.</p>}
+      {f.fields}
+      {error && <p className="error">{error}</p>}
+      <div className="sticky-actions">
+        <button onClick={onCancel}>Cancel</button>
+        <button className="primary" onClick={save} disabled={saving || !f.valid}>
+          {saving ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </>
   );
 }

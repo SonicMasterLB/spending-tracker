@@ -158,6 +158,10 @@ export interface ReceiptInput {
   total: number;
   paymentMethod: PaymentMethod;
   items: ReceiptItem[];
+  /** Category picked on the form; without it, the merchant's rule or the items decide. */
+  categoryId?: string;
+  /** Fiscal receipt number from the QR code. */
+  fiscalNumber?: string;
 }
 
 export interface ReceiptResult {
@@ -171,7 +175,7 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
   const rules = await ruleMap();
   const date = r.date || today();
   const total = round2(r.total);
-  const categoryId = rules.get(merchantKey(r.merchant)) ?? dominantCategory(r.items);
+  const categoryId = r.categoryId ?? rules.get(merchantKey(r.merchant)) ?? dominantCategory(r.items);
 
   return db.transaction("rw", db.transactions, db.receipts, async () => {
     const receipt: Receipt = {
@@ -182,6 +186,7 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
       items: r.items,
       image,
       createdAt: new Date().toISOString(),
+      ...(r.fiscalNumber ? { fiscalNumber: r.fiscalNumber } : {}),
     };
     const receiptId = (await db.receipts.add(receipt)) as number;
 
@@ -218,6 +223,16 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
     await db.receipts.update(receiptId, { transactionId });
     return { receiptId, transactionId, linkedToBank: false };
   });
+}
+
+/** A receipt already saved from the same fiscal QR code, if any. */
+export async function findFiscalReceipt(fiscalNumber: string): Promise<Receipt | undefined> {
+  return db.receipts.filter((r) => r.fiscalNumber === fiscalNumber).first();
+}
+
+/** The category remembered for a merchant, if you've set one before. */
+export async function categoryForMerchant(merchant: string): Promise<string | undefined> {
+  return (await db.rules.get(merchantKey(merchant)))?.categoryId;
 }
 
 /** Other transactions from the same merchant, matched the way rules are (case and spaces ignored). */

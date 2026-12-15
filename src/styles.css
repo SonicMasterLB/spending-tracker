@@ -235,3 +235,7 @@ ul.plain li { margin: 0.35rem 0; }
 .item-top input { flex: 1; min-width: 0; }
 .icon-btn.small-x { font-size: 1rem; padding: 0.4rem 0.6rem; color: var(--muted); }
 .price-input { width: 7.5rem; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* QR codes */
+.qr-text { word-break: break-all; margin: 0; }
+.link-button { background: none; border: none; padding: 0.25rem 0; margin-bottom: 1rem; color: var(--accent); text-decoration: underline; text-align: left; width: 100%; }
