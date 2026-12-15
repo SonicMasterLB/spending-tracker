@@ -1,10 +1,11 @@
-// Draws the app icon (three ascending bars on dark green) as PNGs, with no
+// Draws the app icon (three ascending bars on ink violet, the last in saffron) as PNGs, with no
 // image libraries: raw RGBA pixels -> zlib -> PNG chunks.
 import { writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
 
-const BG = [0x14, 0x38, 0x2b];
-const FG = [0xf5, 0xf3, 0xee];
+const BG = [0x4a, 0x2f, 0xbd];
+const FG = [0xff, 0xff, 0xff];
+const SAFFRON = [0xf0, 0xb4, 0x3c];
 
 function crc32(buf) {
   let c, crc = 0xffffffff;
@@ -31,13 +32,14 @@ function icon(size) {
   const bars = [
     { x: 0.27, h: 0.22 },
     { x: 0.44, h: 0.36 },
-    { x: 0.61, h: 0.5 },
+    { x: 0.61, h: 0.5, c: SAFFRON },
   ];
   const w = 0.12, base = 0.74, r = 0.03;
   for (let y = 0; y < size; y++)
     for (let x = 0; x < size; x++) {
       const u = (x + 0.5) / size, v = (y + 0.5) / size;
       let on = false;
+      let fg = FG;
       for (const b of bars) {
         const top = base - b.h;
         if (u >= b.x && u <= b.x + w && v <= base && v >= top) {
@@ -45,9 +47,10 @@ function icon(size) {
           const cx = u < b.x + r ? b.x + r : u > b.x + w - r ? b.x + w - r : u;
           const cy = v < top + r ? top + r : v;
           on = (u - cx) ** 2 + (v - cy) ** 2 <= r * r || (cx === u || cy === v);
+          if (on) fg = b.c ?? FG;
         }
       }
-      const c = on ? FG : BG;
+      const c = on ? fg : BG;
       const i = (y * size + x) * 4;
       px[i] = c[0]; px[i + 1] = c[1]; px[i + 2] = c[2]; px[i + 3] = 255;
     }

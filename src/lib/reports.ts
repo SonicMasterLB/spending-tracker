@@ -3,13 +3,19 @@ import { category, isSpend } from "./categories";
 import { addDays, addMonths, daysBetween, monthKey, startOfMonth, startOfWeek, today } from "./dates";
 import { round2 } from "./money";
 
+/** The part of a payment that others owe you back, never more than the payment itself. */
+export function owedPart(t: Transaction): number {
+  if (t.amount >= 0 || !t.owedBack || t.owedBack <= 0) return 0;
+  return Math.min(t.owedBack, -t.amount);
+}
+
 /**
  * How much a transaction adds to spending. Money out in a spending category
- * counts; a refund in one (money in) reduces it. Income, transfers and cash
- * withdrawals count as zero.
+ * counts, less any part friends owe you back; a refund in one (money in)
+ * reduces it. Income, transfers and cash withdrawals count as zero.
  */
 export function spendValue(t: Transaction): number {
-  return isSpend(t.categoryId) ? -t.amount : 0;
+  return isSpend(t.categoryId) ? round2(-t.amount - owedPart(t)) : 0;
 }
 
 export function inRange(txs: Transaction[], from: string, to: string): Transaction[] {

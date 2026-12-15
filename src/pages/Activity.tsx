@@ -6,6 +6,8 @@ import { CATEGORIES, category } from "../lib/categories";
 import { monthKey, monthLabel, shortDate } from "../lib/dates";
 import { fmt, round2 } from "../lib/money";
 import { spendValue } from "../lib/reports";
+import { toCsv } from "../lib/csv";
+import { download } from "../lib/backup";
 
 const SHOWN = 500;
 
@@ -79,6 +81,12 @@ export default function Activity() {
           {filtered.length} transaction{filtered.length === 1 ? "" : "s"}
           {totals.spent !== 0 && <> · spent {fmt(totals.spent)}</>}
           {totals.moneyIn > 0 && <> · in {fmt(totals.moneyIn)}</>}
+          <button
+            className="link small"
+            onClick={() => download(new Blob([toCsv(filtered)], { type: "text/csv;charset=utf-8" }), `spending-${month || "all"}-${new Date().toISOString().slice(0, 10)}.csv`)}
+          >
+            Export
+          </button>
           {filtering && (
             <button
               className="link small"

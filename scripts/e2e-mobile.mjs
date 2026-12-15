@@ -209,6 +209,41 @@ await step("Recurring charges", async () => {
   await page.getByRole("button", { name: /Show 1 cancelled or dismissed/ }).waitFor();
 });
 
+await step("Spending calendar", async () => {
+  await page.getByRole("tab", { name: "Month" }).click();
+  const cal = page.locator(".calendar");
+  await cal.waitFor();
+  const days = await cal.locator(".cal-day").count();
+  if (days < 28 || days > 31) fail(`Calendar shows ${days} days`);
+  await checkWidth(page, "Calendar");
+  await shotAt(page, "month-calendar", ".calendar");
+  // The busiest day opens its transactions; back closes them.
+  await cal.locator(".cal-day.l4").first().click();
+  await page.locator(".tx-list.drill li").first().waitFor();
+  await shot(page, "calendar-day");
+  await back(page);
+  if ((await sheets(page)) !== 0) fail("Back should close the day's transactions");
+});
+
+await step("Savings goal", async () => {
+  await page.getByRole("button", { name: "Set a goal" }).click();
+  await page.getByPlaceholder("e.g. New laptop").fill("Laptop");
+  await page.getByPlaceholder("90.000").fill("90.000");
+  await page.getByRole("button", { name: "Create goal" }).click();
+  const row = page.locator(".goals li", { hasText: "Laptop" });
+  await row.waitFor();
+  await row.click();
+  await page.getByLabel("Amount to move").fill("15.000");
+  await page.getByRole("button", { name: "Put in", exact: true }).click();
+  await page.locator(".goal-log li").first().waitFor();
+  await checkWidth(page, "Goal sheet");
+  await shot(page, "goal-sheet");
+  await back(page);
+  const text = await row.textContent();
+  if (!text?.includes("15.000")) fail(`Goal row should show 15.000 saved, shows "${text}"`);
+  await shotAt(page, "month-goals", ".goals");
+});
+
 await step("Activity", async () => {
   await tab(page, "Activity").click();
   await page.locator(".tx-list li").first().waitFor();
@@ -222,6 +257,37 @@ await step("Activity", async () => {
   await back(page);
   if (!(await tab(page, "Overview").getAttribute("class"))?.includes("active")) fail("Back from Activity should return to the Overview");
   if (!page.url().startsWith(BASE)) fail(`Back left the app: now at ${page.url()}`);
+});
+
+await step("Split with a friend", async () => {
+  await tab(page, "Activity").click();
+  await page.locator(".tx-list li", { hasText: "Wolt" }).first().click();
+  await page.getByRole("button", { name: /Split with friends/ }).click();
+  await page.getByRole("button", { name: "Half each" }).click();
+  await page.getByPlaceholder("e.g. Marko").fill("Marko");
+  await page.getByPlaceholder("e.g. Marko").blur();
+  await page.getByText(/Your share/).waitFor();
+  await checkWidth(page, "Split");
+  await shot(page, "split");
+  await back(page);
+  await tab(page, "Overview").click();
+  const owed = page.locator(".owed li", { hasText: "Marko" });
+  await owed.waitFor();
+  await shotAt(page, "owed", ".owed");
+  await owed.getByRole("button", { name: "Paid back" }).click();
+  await owed.waitFor({ state: "detached" });
+});
+
+await step("Export to a spreadsheet", async () => {
+  await tab(page, "Activity").click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export", exact: true }).click();
+  const file = await download;
+  const text = await (await import("node:fs/promises")).readFile(await file.path(), "utf8");
+  if (!text.startsWith("\ufeffDate;Place;Category;Amount (RSD)")) fail(`Export starts with "${text.slice(0, 40)}"`);
+  const rows = text.trim().split("\r\n").length - 1;
+  if (rows < 100) fail(`Export has only ${rows} rows`);
+  notes.push(`exported ${rows} rows`);
 });
 
 for (const t of ["Add", "Ask", "Settings"]) {
@@ -273,7 +339,7 @@ await step("QR code from the gallery", async () => {
 });
 
 if (INLINE) {
-  const wanted = (process.env.E2E_INLINE_SHOTS ?? "month-budgets,month-categories,month-recurring,budget-sheet,transaction-sheet,drill-down").split(",");
+  const wanted = (process.env.E2E_INLINE_SHOTS ?? "overview-month,month-calendar,split,goal-sheet,owed").split(",");
   writeFileSync("e2e-inline.json", JSON.stringify(wanted.map((n) => inline.find(([m]) => m === n)).filter(Boolean)));
 }
 

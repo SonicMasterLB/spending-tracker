@@ -23,6 +23,12 @@ export interface Transaction {
   note?: string;
   /** True once the user picked the category by hand. */
   categoryLocked?: boolean;
+  /** Part of a payment others owe you back (RSD, positive). It doesn't count as your spending. */
+  owedBack?: number;
+  /** Who owes it, as you typed it, e.g. "Marko" or "Ana, Jovan". */
+  owedBy?: string;
+  /** Date (YYYY-MM-DD) they paid you back. */
+  owedSettled?: string;
 }
 
 export interface ReceiptItem {
