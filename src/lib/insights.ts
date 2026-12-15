@@ -1,10 +1,13 @@
 import { merchantKey, type Receipt, type Transaction } from "../db";
+import { budgetStatus, hasBudgets, type BudgetLine, type Budgets } from "./budgets";
 import { category } from "./categories";
 import { addDays, addMonths, daysBetween, monthKey } from "./dates";
 import { round2 } from "./money";
 import { byCategory, byMerchant, inRange, spendValue, totalSpend } from "./reports";
 
 export interface Subscription {
+  /** merchantKey of the merchant, used to remember what you decided about it. */
+  key: string;
   merchant: string;
   categoryId: string;
   amount: number;
@@ -15,6 +18,14 @@ export interface Subscription {
   charges: number;
 }
 
+/** What you told the app about a recurring charge. Stored in settings under "subscriptionStatus". */
+export interface SubStatus {
+  status: "ignored" | "cancelled";
+  /** YYYY-MM-DD you marked it. */
+  at: string;
+}
+export type SubStatusMap = Record<string, SubStatus>;
+
 // Groceries, fuel or coffee bought on a similar day each month aren't subscriptions.
 const RECURRING_CATEGORIES = new Set(["subscriptions", "utilities", "entertainment", "other", "personal", "fees"]);
 
@@ -22,6 +33,14 @@ function median(xs: number[]): number {
   const s = [...xs].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/** Same day of the month, n months later; the 31st becomes the month's last day where needed. */
+export function addMonthsToDate(date: string, n: number): string {
+  const month = addMonths(date.slice(0, 7), n);
+  const day = Number(date.slice(8, 10));
+  const last = Number(addDays(`${addMonths(month, 1)}-01`, -1).slice(8, 10));
+  return `${month}-${String(Math.min(day, last)).padStart(2, "0")}`;
 }
 
 /**
@@ -37,7 +56,7 @@ export function detectSubscriptions(txs: Transaction[], todayStr: string): Subsc
   }
 
   const out: Subscription[] = [];
-  for (const list of groups.values()) {
+  for (const [key, list] of groups) {
     if (list.length < 2) continue;
     list.sort((a, b) => a.date.localeCompare(b.date));
     const amounts = list.map((t) => -t.amount);
@@ -59,17 +78,49 @@ export function detectSubscriptions(txs: Transaction[], todayStr: string): Subsc
 
     const amount = -last.amount;
     out.push({
+      key,
       merchant: last.merchant,
       categoryId: last.categoryId,
       amount,
       cadence,
       monthlyCost: round2(cadence === "monthly" ? amount : amount / 12),
       lastDate: last.date,
-      nextDate: addDays(last.date, cadence === "monthly" ? 30 : 365),
+      nextDate: addMonthsToDate(last.date, cadence === "monthly" ? 1 : 12),
       charges: similar.length,
     });
   }
   return out.sort((a, b) => b.monthlyCost - a.monthlyCost);
+}
+
+export interface SubscriptionView {
+  /** Still running, including ones you cancelled that charged again. */
+  active: Subscription[];
+  /** You marked them cancelled and nothing has been charged since. */
+  cancelled: Subscription[];
+  /** You said these aren't recurring charges. */
+  ignored: Subscription[];
+  /** Marked cancelled, but a charge came after that. */
+  stillCharging: Subscription[];
+  /** Active charges expected in the next 7 days, soonest first. */
+  upcoming: Subscription[];
+}
+
+export function classifySubscriptions(subs: Subscription[], statuses: SubStatusMap, todayStr: string): SubscriptionView {
+  const view: SubscriptionView = { active: [], cancelled: [], ignored: [], stillCharging: [], upcoming: [] };
+  for (const s of subs) {
+    const st = statuses[s.key];
+    if (st?.status === "ignored") view.ignored.push(s);
+    else if (st?.status === "cancelled" && s.lastDate <= st.at) view.cancelled.push(s);
+    else {
+      if (st?.status === "cancelled") view.stillCharging.push(s);
+      view.active.push(s);
+    }
+  }
+  const soon = addDays(todayStr, 7);
+  view.upcoming = view.active
+    .filter((s) => s.nextDate >= todayStr && s.nextDate <= soon)
+    .sort((a, b) => a.nextDate.localeCompare(b.nextDate));
+  return view;
 }
 
 export interface Tip {
@@ -79,12 +130,52 @@ export interface Tip {
   yearly: number;
 }
 
+const n0 = (v: number) => Math.round(v).toLocaleString("sr-Latn-RS");
+
+export interface TipOptions {
+  budgets?: Budgets | null;
+  subStatus?: SubStatusMap;
+}
+
 /** Rule-based tips that need no API call. Claude's suggestions go deeper. */
-export function localTips(txs: Transaction[], todayStr: string): Tip[] {
+export function localTips(txs: Transaction[], todayStr: string, opts: TipOptions = {}): Tip[] {
   const tips: Tip[] = [];
   const last30 = inRange(txs, addDays(todayStr, -29), todayStr);
   const prev90 = inRange(txs, addDays(todayStr, -119), addDays(todayStr, -30));
   const havePrev = txs.some((t) => t.date <= addDays(todayStr, -119));
+
+  const subs = classifySubscriptions(detectSubscriptions(txs, todayStr), opts.subStatus ?? {}, todayStr);
+
+  // Budgets you set, for the month in progress.
+  if (hasBudgets(opts.budgets)) {
+    const pace: BudgetLine[] = [];
+    for (const b of budgetStatus(txs, opts.budgets, monthKey(todayStr), todayStr, subs.active)) {
+      const name = b.key === "total" ? "Monthly budget" : `${b.label} budget`;
+      if (b.state === "over") {
+        tips.push({
+          title: `${name}: ${n0(b.spent - b.limit)} RSD over`,
+          detail: `${n0(b.spent)} RSD spent this month against ${n0(b.limit)} RSD.`,
+          yearly: (b.spent - b.limit) * 12 + 1e6, // a broken budget goes first
+        });
+      } else if (b.state === "warn" && b.projected != null && b.projected > b.limit) {
+        pace.push(b);
+      }
+    }
+    if (pace.length === 1) {
+      const b = pace[0];
+      tips.push({
+        title: `${b.key === "total" ? "Monthly budget" : `${b.label} budget`} is on pace to run over`,
+        detail: `${n0(b.spent)} of ${n0(b.limit)} RSD used. At this pace the month ends near ${n0(b.projected!)} RSD.${b.perDay != null ? ` Keep to about ${n0(b.perDay)} RSD a day to stay inside it.` : ""}`,
+        yearly: (b.projected! - b.limit) * 12 + 5e5,
+      });
+    } else if (pace.length > 1) {
+      tips.push({
+        title: `${pace.length} budgets are on pace to run over`,
+        detail: pace.map((b) => `${b.label}: heading for ${n0(b.projected!)} of ${n0(b.limit)} RSD`).join(". ") + ".",
+        yearly: pace.reduce((s, b) => s + (b.projected! - b.limit) * 12, 0) + 5e5,
+      });
+    }
+  }
 
   // Categories running well above their usual level.
   if (havePrev) {
@@ -95,7 +186,7 @@ export function localTips(txs: Transaction[], todayStr: string): Tip[] {
       if (value - usual >= 2000 && value >= usual * 1.25) {
         tips.push({
           title: `${category(id).name} is up ${usual ? Math.round((value / usual - 1) * 100) + "%" : "sharply"}`,
-          detail: `${Math.round(value).toLocaleString("sr-Latn-RS")} RSD in the last 30 days against a usual ${Math.round(usual).toLocaleString("sr-Latn-RS")} RSD.`,
+          detail: `${n0(value)} RSD in the last 30 days against a usual ${n0(usual)} RSD.`,
           yearly: (value - usual) * 12,
         });
       }
@@ -106,8 +197,8 @@ export function localTips(txs: Transaction[], todayStr: string): Tip[] {
   for (const m of byMerchant(last30)) {
     if (m.count >= 6 && m.total / m.count <= 1500) {
       tips.push({
-        title: `${m.count} visits to ${m.merchant} this month`,
-        detail: `Small amounts, ${Math.round(m.total).toLocaleString("sr-Latn-RS")} RSD in total. At this pace that's about ${Math.round(m.total * 12).toLocaleString("sr-Latn-RS")} RSD a year.`,
+        title: `${m.count} visits to ${m.merchant} in 30 days`,
+        detail: `Small amounts, ${n0(m.total)} RSD in total. At this pace that's about ${n0(m.total * 12)} RSD a year.`,
         yearly: m.total * 12,
       });
     }
@@ -118,15 +209,23 @@ export function localTips(txs: Transaction[], todayStr: string): Tip[] {
   if (delivery && delivery.value >= 3000) {
     tips.push({
       title: "Food delivery",
-      detail: `${Math.round(delivery.value).toLocaleString("sr-Latn-RS")} RSD in 30 days. Halving it saves about ${Math.round(delivery.value * 6).toLocaleString("sr-Latn-RS")} RSD a year.`,
+      detail: `${n0(delivery.value)} RSD in 30 days. Halving it saves about ${n0(delivery.value * 6)} RSD a year.`,
       yearly: delivery.value * 6,
     });
   }
 
-  for (const s of detectSubscriptions(txs, todayStr)) {
+  for (const s of subs.stillCharging) {
+    tips.push({
+      title: `${s.merchant} charged again after you cancelled`,
+      detail: `${n0(s.amount)} RSD on ${s.lastDate}. Check that the cancellation went through, or ask for a refund.`,
+      yearly: s.monthlyCost * 12 + 1e6,
+    });
+  }
+  for (const s of subs.active) {
+    if (subs.stillCharging.includes(s)) continue;
     tips.push({
       title: `${s.categoryId === "subscriptions" ? "Subscription" : "Recurring"}: ${s.merchant}`,
-      detail: `${Math.round(s.amount).toLocaleString("sr-Latn-RS")} RSD ${s.cadence === "monthly" ? "a month" : "a year"}, next charge around ${s.nextDate}. Still using it?`,
+      detail: `${n0(s.amount)} RSD ${s.cadence === "monthly" ? "a month" : "a year"}, next charge around ${s.nextDate}. Still using it?`,
       yearly: s.monthlyCost * 12,
     });
   }
@@ -135,7 +234,7 @@ export function localTips(txs: Transaction[], todayStr: string): Tip[] {
 }
 
 /** Compact picture of the data for Claude: totals, not the raw history. */
-export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: string) {
+export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: string, opts: TipOptions = {}) {
   const months: Record<string, unknown> = {};
   const thisMonth = monthKey(todayStr);
   for (let i = 5; i >= 0; i--) {
@@ -162,17 +261,31 @@ export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: 
       items.set(k, cur);
     }
 
+  const subs = classifySubscriptions(detectSubscriptions(txs, todayStr), opts.subStatus ?? {}, todayStr);
+
   return {
     today: todayStr,
     currency: "RSD",
     dataFrom: txs.length ? txs.reduce((m, t) => (t.date < m ? t.date : m), txs[0].date) : null,
     months,
     topMerchantsLast90Days: byMerchant(recent).slice(0, 20),
-    subscriptions: detectSubscriptions(txs, todayStr).map((s) => ({
+    subscriptions: subs.active.map((s) => ({
       merchant: s.merchant,
       amount: s.amount,
       cadence: s.cadence,
+      ...(subs.stillCharging.includes(s) ? { note: "user cancelled it, but it charged again" } : {}),
     })),
+    ...(subs.cancelled.length ? { cancelledSubscriptions: subs.cancelled.map((s) => s.merchant) } : {}),
+    ...(hasBudgets(opts.budgets)
+      ? {
+          budgetsThisMonth: budgetStatus(txs, opts.budgets, thisMonth, todayStr, subs.active).map((b) => ({
+            budget: b.key,
+            limit: b.limit,
+            spent: b.spent,
+            projected: b.projected,
+          })),
+        }
+      : {}),
     topReceiptItemsLast90Days: [...items]
       .map(([name, v]) => ({ name, total: round2(v.total), count: v.count, categoryId: v.categoryId }))
       .sort((a, b) => b.total - a.total)

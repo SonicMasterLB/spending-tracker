@@ -12,7 +12,8 @@ import {
 } from "./reconcile";
 
 export interface ImportResult {
-  statementId: number;
+  /** Null when every row was already imported, so no new statement was recorded. */
+  statementId: number | null;
   added: number;
   skipped: number;
   linkedReceipts: number;
@@ -25,22 +26,17 @@ async function ruleMap(): Promise<Map<string, string>> {
   return new Map(rules.map((r) => [r.merchant, r.categoryId]));
 }
 
+/** A scanned card receipt waiting for its bank row. "Not sure" receipts may be card payments too. */
+function awaitsBankRow(t: Transaction): boolean {
+  return t.source === "receipt" && t.paymentMethod !== "cash" && t.amount < 0;
+}
+
 export async function saveStatement(s: ExtractedStatement, fileName: string): Promise<ImportResult> {
   const reconciliation = reconcile(s);
   const rules = await ruleMap();
   const rows = transactionRows(s);
 
   return db.transaction("rw", db.transactions, db.statements, db.receipts, async () => {
-    const statementId = (await db.statements.add({
-      month: s.month,
-      openingBalance: s.openingBalance,
-      closingBalance: s.closingBalance,
-      reconciled: reconciliation.ok,
-      importedAt: new Date().toISOString(),
-      fileName,
-      transactionCount: rows.length,
-    })) as number;
-
     const seen = new Map<string, number>();
     const candidates: Transaction[] = rows.map((r) => {
       const base = `${r.bookingDate}|${rowAmount(r)}|${r.description}`;
@@ -55,7 +51,6 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
         source: "nlb",
         paymentMethod: "card",
         dedupeKey: dedupeKey(r, occurrence),
-        statementId,
       };
     });
 
@@ -65,14 +60,25 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
       ),
     );
     const fresh = candidates.filter((c) => !existing.has(c.dedupeKey));
+    const skipped = candidates.length - fresh.length;
+
+    // The same statement imported again: nothing to record.
+    if (!fresh.length) return { statementId: null, added: 0, skipped, linkedReceipts: 0, reconciliation };
+
+    const statementId = (await db.statements.add({
+      month: s.month,
+      openingBalance: s.openingBalance,
+      closingBalance: s.closingBalance,
+      reconciled: reconciliation.ok,
+      importedAt: new Date().toISOString(),
+      fileName,
+      transactionCount: fresh.length,
+    })) as number;
+    for (const tx of fresh) tx.statementId = statementId;
 
     // A card receipt scanned before the statement arrived is already a
     // transaction. Merge it into the bank row so the purchase counts once.
-    const pendingReceiptTx = await db.transactions
-      .where("source")
-      .equals("receipt")
-      .filter((t) => t.paymentMethod === "card")
-      .toArray();
+    const pendingReceiptTx = await db.transactions.where("source").equals("receipt").filter(awaitsBankRow).toArray();
     let linkedReceipts = 0;
     for (const tx of fresh) {
       if (tx.amount >= 0) continue;
@@ -89,11 +95,45 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
 
     const ids = (await db.transactions.bulkAdd(fresh, { allKeys: true })) as number[];
     for (let i = 0; i < fresh.length; i++) {
-      if (fresh[i].receiptId != null) await db.receipts.update(fresh[i].receiptId!, { transactionId: ids[i] });
+      if (fresh[i].receiptId != null) {
+        await db.receipts.update(fresh[i].receiptId!, { transactionId: ids[i], paymentMethod: "card" });
+      }
     }
 
-    await db.statements.update(statementId, { transactionCount: fresh.length });
-    return { statementId, added: fresh.length, skipped: candidates.length - fresh.length, linkedReceipts, reconciliation };
+    return { statementId, added: fresh.length, skipped, linkedReceipts, reconciliation };
+  });
+}
+
+/**
+ * Undoes a statement import: its bank rows go, and any receipt that was matched
+ * to one of them becomes its own transaction again, so nothing is lost and
+ * nothing counts twice if the statement is imported again.
+ */
+export async function deleteStatement(statementId: number): Promise<number> {
+  return db.transaction("rw", db.transactions, db.receipts, db.statements, async () => {
+    const txs = await db.transactions.where("statementId").equals(statementId).toArray();
+    await db.transactions.bulkDelete(txs.map((t) => t.id!));
+    for (const t of txs) {
+      if (t.receiptId == null) continue;
+      const r = await db.receipts.get(t.receiptId);
+      if (!r) continue;
+      const id = (await db.transactions.add({
+        date: r.date,
+        amount: -r.total,
+        description: `Receipt: ${r.merchant}`,
+        merchant: r.merchant,
+        categoryId: t.categoryId,
+        categoryLocked: t.categoryLocked,
+        note: t.note,
+        source: "receipt",
+        paymentMethod: r.paymentMethod,
+        dedupeKey: `receipt|${r.id}`,
+        receiptId: r.id,
+      })) as number;
+      await db.receipts.update(r.id!, { transactionId: id });
+    }
+    await db.statements.delete(statementId);
+    return txs.length;
   });
 }
 
@@ -157,11 +197,13 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
           receiptId,
           categoryId: match.categoryLocked ? match.categoryId : categoryId,
         });
-        await db.receipts.update(receiptId, { transactionId: match.id });
+        await db.receipts.update(receiptId, { transactionId: match.id, paymentMethod: "card" });
         return { receiptId, transactionId: match.id!, linkedToBank: true };
       }
     }
 
+    // "Not sure" stays as it is: it counts as spending now, and if a bank row
+    // with the same amount turns up later, the two are merged.
     const transactionId = (await db.transactions.add({
       date,
       amount: -total,
@@ -169,7 +211,7 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
       merchant: r.merchant,
       categoryId,
       source: "receipt",
-      paymentMethod: r.paymentMethod === "unknown" ? "cash" : r.paymentMethod,
+      paymentMethod: r.paymentMethod,
       dedupeKey: `receipt|${receiptId}`,
       receiptId,
     })) as number;
@@ -178,24 +220,73 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
   });
 }
 
+/** Other transactions from the same merchant, matched the way rules are (case and spaces ignored). */
+async function sameMerchant(tx: Transaction): Promise<Transaction[]> {
+  const key = merchantKey(tx.merchant);
+  return db.transactions.filter((t) => t.id !== tx.id && merchantKey(t.merchant) === key).toArray();
+}
+
 /**
- * Changes a transaction's category, remembers the choice for that merchant,
- * and applies it to the merchant's other transactions you haven't set by hand.
+ * Changes a transaction's category. With applyToMerchant (the default) the
+ * choice is remembered for that merchant and applied to its other
+ * transactions you haven't set by hand; without it, only this one changes.
+ * Returns how many other transactions moved.
  */
-export async function setCategory(txId: number, categoryId: string): Promise<number> {
+export async function setCategory(txId: number, categoryId: string, applyToMerchant = true): Promise<number> {
   return db.transaction("rw", db.transactions, db.rules, async () => {
     const tx = await db.transactions.get(txId);
     if (!tx) return 0;
     await db.transactions.update(txId, { categoryId, categoryLocked: true });
-    const key = merchantKey(tx.merchant);
-    await db.rules.put({ merchant: key, categoryId });
-    const others = await db.transactions
-      .where("merchant")
-      .equals(tx.merchant)
-      .filter((t) => t.id !== txId && !t.categoryLocked)
-      .toArray();
+    if (!applyToMerchant) return 0;
+    await db.rules.put({ merchant: merchantKey(tx.merchant), categoryId });
+    const others = (await sameMerchant(tx)).filter((t) => !t.categoryLocked);
     for (const o of others) await db.transactions.update(o.id!, { categoryId });
     return others.length;
+  });
+}
+
+/**
+ * Renames a merchant, e.g. "MAXI 0123 BEOGRAD" to "Maxi", so reports group it
+ * properly. With everywhere, every transaction with the old name changes and a
+ * remembered category moves to the new name. Returns how many changed.
+ */
+export async function renameMerchant(txId: number, name: string, everywhere: boolean): Promise<number> {
+  const newName = name.trim();
+  if (!newName) return 0;
+  return db.transaction("rw", db.transactions, db.rules, db.receipts, async () => {
+    const tx = await db.transactions.get(txId);
+    if (!tx || tx.merchant === newName) return 0;
+    const targets = everywhere ? [tx, ...(await sameMerchant(tx))] : [tx];
+    for (const t of targets) {
+      await db.transactions.update(t.id!, { merchant: newName });
+      if (t.receiptId != null && t.source === "receipt") await db.receipts.update(t.receiptId, { merchant: newName });
+    }
+    if (everywhere) {
+      const oldRule = await db.rules.get(merchantKey(tx.merchant));
+      const newKey = merchantKey(newName);
+      if (oldRule && !(await db.rules.get(newKey))) await db.rules.put({ merchant: newKey, categoryId: oldRule.categoryId });
+    }
+    return targets.length;
+  });
+}
+
+/**
+ * Corrects a transaction you entered or scanned. Bank rows can't be changed
+ * this way: their amounts and dates are checked against the statement.
+ */
+export async function updateTransaction(txId: number, patch: { date?: string; amount?: number }): Promise<void> {
+  await db.transaction("rw", db.transactions, db.receipts, async () => {
+    const tx = await db.transactions.get(txId);
+    if (!tx || tx.source === "nlb") return;
+    const date = patch.date || undefined;
+    const amount = patch.amount != null && Number.isFinite(patch.amount) && patch.amount !== 0 ? round2(patch.amount) : undefined;
+    await db.transactions.update(txId, { ...(date ? { date } : {}), ...(amount != null ? { amount } : {}) });
+    if (tx.source === "receipt" && tx.receiptId != null) {
+      await db.receipts.update(tx.receiptId, {
+        ...(date ? { date } : {}),
+        ...(amount != null ? { total: Math.abs(amount) } : {}),
+      });
+    }
   });
 }
 
@@ -231,4 +322,9 @@ export async function deleteTransaction(id: number): Promise<void> {
     else if (tx.receiptId != null) await db.receipts.update(tx.receiptId, { transactionId: undefined });
     await db.transactions.delete(id);
   });
+}
+
+/** Merchant -> category choices the app remembers, for Settings. */
+export async function forgetRule(merchant: string): Promise<void> {
+  await db.rules.delete(merchant);
 }

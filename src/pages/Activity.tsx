@@ -1,148 +1,134 @@
 import { useLiveQuery } from "dexie-react-hooks";
-import { useEffect, useMemo, useState } from "react";
-import { CategorySelect, Sheet } from "../components/ui";
+import { useMemo, useState } from "react";
+import { SOURCE_LABEL, TxSheet } from "../components/TxSheet";
 import { db, type Transaction } from "../db";
 import { CATEGORIES, category } from "../lib/categories";
-import { shortDate } from "../lib/dates";
-import { fmt } from "../lib/money";
-import { deleteTransaction, setCategory } from "../lib/store";
+import { monthKey, monthLabel, shortDate } from "../lib/dates";
+import { fmt, round2 } from "../lib/money";
+import { spendValue } from "../lib/reports";
 
-const SOURCE_LABEL = { nlb: "Bank", receipt: "Receipt", manual: "Manual" } as const;
+const SHOWN = 500;
 
 export default function Activity() {
   const txs = useLiveQuery(() => db.transactions.orderBy("date").reverse().toArray(), []);
   const [q, setQ] = useState("");
   const [cat, setCat] = useState("");
+  const [month, setMonth] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
+
+  const months = useMemo(() => [...new Set((txs ?? []).map((t) => monthKey(t.date)))], [txs]);
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return (txs ?? []).filter(
       (t) =>
         (!cat || t.categoryId === cat) &&
-        (!needle || t.merchant.toLowerCase().includes(needle) || t.description.toLowerCase().includes(needle)),
+        (!month || monthKey(t.date) === month) &&
+        (!needle ||
+          t.merchant.toLowerCase().includes(needle) ||
+          t.description.toLowerCase().includes(needle) ||
+          (t.note ?? "").toLowerCase().includes(needle)),
     );
-  }, [txs, q, cat]);
+  }, [txs, q, cat, month]);
+
+  const totals = useMemo(() => {
+    let spent = 0;
+    let moneyIn = 0;
+    for (const t of filtered) {
+      spent += spendValue(t);
+      if (t.amount > 0 && category(t.categoryId).kind === "income") moneyIn += t.amount;
+    }
+    return { spent: round2(spent), moneyIn: round2(moneyIn) };
+  }, [filtered]);
 
   const groups = useMemo(() => {
     const m = new Map<string, Transaction[]>();
-    for (const t of filtered.slice(0, 500)) m.set(t.date, [...(m.get(t.date) ?? []), t]);
+    for (const t of filtered.slice(0, SHOWN)) m.set(t.date, [...(m.get(t.date) ?? []), t]);
     return [...m];
   }, [filtered]);
+
+  const filtering = !!(q || cat || month);
 
   return (
     <section className="page">
       <h1>Activity</h1>
       <div className="filters">
-        <input type="search" placeholder="Search merchant or description" value={q} onChange={(e) => setQ(e.target.value)} />
-        <select value={cat} onChange={(e) => setCat(e.target.value)}>
-          <option value="">All categories</option>
-          {CATEGORIES.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
-        </select>
+        <input type="search" placeholder="Search merchant, description or note" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="filter-row">
+          <select value={month} onChange={(e) => setMonth(e.target.value)} aria-label="Month">
+            <option value="">All months</option>
+            {months.map((m) => (
+              <option key={m} value={m}>
+                {monthLabel(m)}
+              </option>
+            ))}
+          </select>
+          <select value={cat} onChange={(e) => setCat(e.target.value)} aria-label="Category">
+            <option value="">All categories</option>
+            {CATEGORIES.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
-      {groups.length === 0 && <p className="muted">No transactions{q || cat ? " match" : " yet"}.</p>}
+      {filtered.length > 0 && (
+        <p className="muted small summary-line">
+          {filtered.length} transaction{filtered.length === 1 ? "" : "s"}
+          {totals.spent !== 0 && <> · spent {fmt(totals.spent)}</>}
+          {totals.moneyIn > 0 && <> · in {fmt(totals.moneyIn)}</>}
+          {filtering && (
+            <button
+              className="link small"
+              onClick={() => {
+                setQ("");
+                setCat("");
+                setMonth("");
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </p>
+      )}
+
+      {groups.length === 0 && <p className="muted">No transactions{filtering ? " match" : " yet"}.</p>}
 
       {groups.map(([date, list]) => (
         <div key={date} className="day-group">
           <div className="day-head">{shortDate(date)}</div>
           <ul className="tx-list">
             {list.map((t) => (
-              <li key={t.id} onClick={() => setOpenId(t.id!)}>
-                <span className="dot" style={{ background: category(t.categoryId).color }} aria-hidden />
-                <div className="tx-main">
-                  <div>{t.merchant}</div>
-                  <div className="muted small">
-                    {category(t.categoryId).name} · {SOURCE_LABEL[t.source]}
-                    {t.receiptId != null && t.source === "nlb" ? " + receipt" : ""}
-                  </div>
-                </div>
-                <span className={`num ${t.amount > 0 ? "pos" : ""}`}>{fmt(t.amount, true)}</span>
-              </li>
+              <TxRow key={t.id} t={t} onOpen={() => setOpenId(t.id!)} />
             ))}
           </ul>
         </div>
       ))}
+
+      {filtered.length > SHOWN && (
+        <p className="muted small">Showing the newest {SHOWN}. Pick a month or search to see older ones.</p>
+      )}
 
       {openId != null && <TxSheet id={openId} onClose={() => setOpenId(null)} />}
     </section>
   );
 }
 
-function TxSheet({ id, onClose }: { id: number; onClose: () => void }) {
-  const tx = useLiveQuery(() => db.transactions.get(id), [id]);
-  const receipt = useLiveQuery(async () => (tx?.receiptId != null ? db.receipts.get(tx.receiptId) : undefined), [tx?.receiptId]);
-  const [note, setNote] = useState("");
-  const [msg, setMsg] = useState("");
-  const [imgUrl, setImgUrl] = useState<string | null>(null);
-
-  useEffect(() => setNote(tx?.note ?? ""), [tx?.id]);
-  useEffect(() => {
-    if (!receipt?.image) return;
-    const url = URL.createObjectURL(receipt.image);
-    setImgUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [receipt?.image]);
-
-  if (!tx) return null;
-
+export function TxRow({ t, onOpen, showDate }: { t: Transaction; onOpen: () => void; showDate?: boolean }) {
   return (
-    <Sheet title={tx.merchant} onClose={onClose}>
-      <div className="detail-amount">{fmt(tx.amount, true)}</div>
-      <p className="muted small">
-        {shortDate(tx.date)} {tx.date.slice(0, 4)} · {SOURCE_LABEL[tx.source]} · {tx.paymentMethod}
-      </p>
-      {tx.source === "nlb" && <p className="small mono">{tx.description}</p>}
-
-      <label>
-        Category
-        <CategorySelect
-          value={tx.categoryId}
-          onChange={async (c) => {
-            const n = await setCategory(id, c);
-            setMsg(n ? `Also moved ${n} other ${tx.merchant} transaction${n === 1 ? "" : "s"}. Future ones will follow.` : `Future ${tx.merchant} transactions will go here too.`);
-          }}
-        />
-      </label>
-      {msg && <p className="muted small">{msg}</p>}
-
-      <label>
-        Note
-        <input value={note} onChange={(e) => setNote(e.target.value)} onBlur={() => db.transactions.update(id, { note })} />
-      </label>
-
-      {receipt && (
-        <div className="receipt-box">
-          <h3>Receipt items</h3>
-          <ul className="list">
-            {receipt.items.map((it, i) => (
-              <li key={i}>
-                <span>
-                  {it.name}
-                  {it.quantity !== 1 && <span className="muted small"> ×{it.quantity}</span>}
-                </span>
-                <span className="num">{fmt(it.total, true)}</span>
-              </li>
-            ))}
-          </ul>
-          {imgUrl && <img src={imgUrl} alt="Receipt photo" className="receipt-img" />}
+    <li onClick={onOpen} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onOpen()}>
+      <span className="dot" style={{ background: category(t.categoryId).color }} aria-hidden />
+      <div className="tx-main">
+        <div>{t.merchant}</div>
+        <div className="muted small">
+          {showDate ? `${shortDate(t.date)} · ` : ""}
+          {category(t.categoryId).name} · {SOURCE_LABEL[t.source]}
+          {t.receiptId != null && t.source === "nlb" ? " + receipt" : ""}
         </div>
-      )}
-
-      <button
-        className="danger"
-        onClick={async () => {
-          if (!confirm("Delete this transaction?")) return;
-          await deleteTransaction(id);
-          onClose();
-        }}
-      >
-        Delete
-      </button>
-    </Sheet>
+      </div>
+      <span className={`num ${t.amount > 0 ? "pos" : ""}`}>{fmt(t.amount, true)}</span>
+    </li>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Slice } from "../lib/reports";
 import { fmt } from "../lib/money";
 
@@ -66,15 +66,32 @@ export function BarChart({
   );
 }
 
-/** Horizontal bars with the name and amount as text, so identity never relies on colour. */
-export function RankBars({ rows, total }: { rows: { key: string; label: string; value: number; sub?: string }[]; total: number }) {
+/**
+ * Horizontal bars with the name and amount as text, so identity never relies
+ * on colour. With onSelect, each row opens the transactions behind it.
+ */
+export function RankBars({
+  rows,
+  total,
+  onSelect,
+}: {
+  rows: { key: string; label: string; value: number; sub?: ReactNode }[];
+  total: number;
+  onSelect?: (key: string) => void;
+}) {
   const max = Math.max(1, ...rows.map((r) => r.value));
   return (
-    <ul className="rank">
+    <ul className={`rank${onSelect ? " selectable" : ""}`}>
       {rows.map((r) => (
-        <li key={r.key}>
+        <li
+          key={r.key}
+          onClick={onSelect ? () => onSelect(r.key) : undefined}
+          role={onSelect ? "button" : undefined}
+          tabIndex={onSelect ? 0 : undefined}
+          onKeyDown={onSelect ? (e) => e.key === "Enter" && onSelect(r.key) : undefined}
+        >
           <div className="rank-head">
-            <span>{r.label}</span>
+            <span className="rank-label">{r.label}</span>
             <span className="num">
               {fmt(r.value)}
               <span className="muted"> · {total > 0 ? Math.round((r.value / total) * 100) : 0}%</span>

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useBackLayer } from "../lib/back";
 import { CATEGORIES } from "../lib/categories";
 
 export function CategorySelect({ value, onChange }: { value: string; onChange: (id: string) => void }) {
@@ -13,7 +14,9 @@ export function CategorySelect({ value, onChange }: { value: string; onChange: (
   );
 }
 
+/** Bottom sheet. The phone's back button closes it. */
 export function Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  useBackLayer(true, onClose);
   return (
     <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={title}>
@@ -54,6 +57,16 @@ export function Spinner({ label }: { label: string }) {
     <div className="spinner-row">
       <span className="spinner" aria-hidden />
       <span>{label}</span>
+    </div>
+  );
+}
+
+/** Thin progress bar for a budget: fills up to the limit, turns amber near it and red past it. */
+export function Meter({ value, max, state }: { value: number; max: number; state: "ok" | "warn" | "over" }) {
+  const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
+  return (
+    <div className="meter" role="progressbar" aria-valuemin={0} aria-valuemax={max} aria-valuenow={Math.round(value)}>
+      <div className={`meter-fill ${state}`} style={{ width: `${pct}%` }} />
     </div>
   );
 }

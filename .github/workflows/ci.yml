@@ -1,0 +1,83 @@
+name: CI
+
+# Every push, on any branch. A pull request shows the result for its latest commit.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # Each failure is also written as an annotation, so it shows on the
+      # pull request next to the code.
+      - name: Type-check
+        run: |
+          if ! npx tsc --noEmit -p . --pretty false > tsc.log 2>&1; then
+            cat tsc.log
+            head -n 40 tsc.log | while IFS= read -r line; do echo "::error title=tsc::$line"; done
+            exit 1
+          fi
+
+      - name: Unit tests
+        run: |
+          npx vitest run --reporter=default --reporter=github-actions --reporter=json --outputFile.json=vitest.json
+          node -e 'const r=require("./vitest.json"); console.log(`::notice title=Unit tests::${r.numPassedTests} of ${r.numTotalTests} passed in ${r.numTotalTestSuites} suites`)'
+
+      - name: Build
+        run: |
+          if ! npx vite build > build.log 2>&1; then
+            cat build.log
+            tail -n 30 build.log | while IFS= read -r line; do echo "::error title=build::$line"; done
+            exit 1
+          fi
+          tail -n 15 build.log
+
+      # A phone-sized run through the built app (scripts/e2e-mobile.mjs).
+      # Playwright is installed only here, so it isn't a project dependency.
+      - name: Install Playwright
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1
+          npx playwright install --with-deps chromium
+
+      - name: Mobile smoke test
+        env:
+          # Screens as notices only when the commit message asks for them.
+          E2E_INLINE: ${{ contains(github.event.head_commit.message, '[inline-shots]') && '1' || '0' }}
+        run: |
+          npx vite preview --port 4173 --strictPort > preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4173/ > /dev/null && break; sleep 1; done
+          node scripts/e2e-mobile.mjs
+
+      # Only with [inline-shots] in the commit message: a few screens as
+      # annotations (each step may add at most 10 notices and 10 warnings).
+      - name: Inline screenshots 1
+        if: always() && contains(github.event.head_commit.message, '[inline-shots]')
+        run: node scripts/print-inline-shots.mjs 0 20
+      - name: Inline screenshots 2
+        if: always() && contains(github.event.head_commit.message, '[inline-shots]')
+        run: node scripts/print-inline-shots.mjs 20 40
+      - name: Inline screenshots 3
+        if: always() && contains(github.event.head_commit.message, '[inline-shots]')
+        run: node scripts/print-inline-shots.mjs 40 46
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-screenshots
+          path: e2e-shots/
+          if-no-files-found: ignore

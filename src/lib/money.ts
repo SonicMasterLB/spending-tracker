@@ -25,3 +25,17 @@ export function parseSerbianNumber(text: string): number | null {
 export function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
+
+/** Parses what people type for an amount: "1.299,50", "1299.5" or "1 299". */
+export function parseAmount(text: string): number {
+  const t = text.replace(/\s/g, "");
+  if (!t) return NaN;
+  // Both separators: the last one is the decimal mark.
+  if (t.includes(",") && t.includes(".")) {
+    return t.lastIndexOf(",") > t.lastIndexOf(".") ? Number(t.replace(/\./g, "").replace(",", ".")) : Number(t.replace(/,/g, ""));
+  }
+  if (t.includes(",")) return Number(t.replace(",", "."));
+  // A lone dot followed by exactly three digits is a thousands separator ("1.200").
+  if (/^\d{1,3}(\.\d{3})+$/.test(t)) return Number(t.replace(/\./g, ""));
+  return Number(t);
+}
