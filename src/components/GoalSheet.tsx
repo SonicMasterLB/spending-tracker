@@ -51,7 +51,7 @@ export function GoalSheet({
           <div className="row-input goal-move">
             <input inputMode="decimal" value={move} onChange={(e) => setMove(e.target.value)} placeholder="Amount (RSD)" aria-label="Amount to move" />
             <button className="primary" onClick={() => moveMoney(1)}>
-              Add
+              Put in
             </button>
             <button onClick={() => moveMoney(-1)}>Take out</button>
           </div>

@@ -234,7 +234,7 @@ await step("Savings goal", async () => {
   await row.waitFor();
   await row.click();
   await page.getByLabel("Amount to move").fill("15.000");
-  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("button", { name: "Put in", exact: true }).click();
   await page.locator(".goal-log li").first().waitFor();
   await checkWidth(page, "Goal sheet");
   await shot(page, "goal-sheet");
