@@ -3,16 +3,20 @@ import { useMemo, useState } from "react";
 import type { Tab } from "../App";
 import { BarChart, RankBars } from "../components/BarChart";
 import { BudgetSheet } from "../components/BudgetSheet";
+import { SpendCalendar } from "../components/Calendar";
+import { GoalSheet } from "../components/GoalSheet";
 import { DrillSheet } from "../components/DrillSheet";
 import { SubscriptionSheet } from "../components/SubscriptionSheet";
 import { Meter, Segmented, Spinner } from "../components/ui";
 import { db, getSetting, merchantKey, setSetting, type Transaction } from "../db";
 import { budgetStatus, hasBudgets, NO_BUDGETS, type BudgetLine, type Budgets } from "../lib/budgets";
-import { category, isFixedCost } from "../lib/categories";
+import { category, isFixedCost, isSpend as isSpendCat } from "../lib/categories";
 import { describeError, getSuggestions, writeReport, type Suggestion } from "../lib/claude";
 import { addDays, addMonths, monthKey, monthLabel, shortDate, today } from "../lib/dates";
 import { buildSummary, classifySubscriptions, detectSubscriptions, localTips, type SubStatusMap } from "../lib/insights";
+import { goalProgress, loadGoals, saveGoals, type Goal } from "../lib/goals";
 import { fmt } from "../lib/money";
+import { owedSummary, settleOwed } from "../lib/split";
 import { elapsedShare, periodReport, type Period, type PeriodReport } from "../lib/reports";
 
 const PERIODS: { id: Period; label: string }[] = [
@@ -74,6 +78,10 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
   const [subKey, setSubKey] = useState<string | null>(null);
   const [editBudgets, setEditBudgets] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  const goals = useLiveQuery(() => loadGoals(), []);
+  // A goal id, "new" for a new goal, or null when no goal sheet is open.
+  const [goalId, setGoalId] = useState<string | null>(null);
+  const [dayDrill, setDayDrill] = useState<string | null>(null);
 
   const todayStr = today();
   const report = useMemo(() => (txs ? periodReport(txs, period, anchor) : null), [txs, period, anchor]);
@@ -88,6 +96,8 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
     () => (txs && hasBudgets(budgets) ? budgetStatus(txs, budgets, budgetMonth, todayStr, subs?.active) : []),
     [txs, budgets, budgetMonth, todayStr, subs],
   );
+
+  const owed = useMemo(() => (txs ? owedSummary(txs) : null), [txs]);
 
   if (!txs || !report) return null;
 
@@ -163,6 +173,15 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
     }
   }
 
+  const openGoal = goals?.find((g) => g.id === goalId);
+  async function putGoal(g: Goal) {
+    const list = await loadGoals();
+    await saveGoals(list.some((x) => x.id === g.id) ? list.map((x) => (x.id === g.id ? g : x)) : [...list, g]);
+  }
+  async function dropGoal(id: string) {
+    await saveGoals((await loadGoals()).filter((g) => g.id !== id));
+  }
+
   const drillCategory = (id: string) => setDrill({ kind: "category", key: id, title: category(id).name });
   const drillMerchant = (name: string) => setDrill({ kind: "merchant", key: merchantKey(name), title: name });
   const drillTxs: Transaction[] = !drill
@@ -193,11 +212,14 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
       </div>
 
       <div className="card hero">
-        <div className="muted small">Spent</div>
-        <div className="hero-num">{fmt(report.total)}</div>
+        <div className="hero-label">Spent</div>
+        <div className="hero-num">
+          {fmt(report.total).replace(/\s*RSD$/, "")}
+          <span className="unit">RSD</span>
+        </div>
         {diff != null && (
           <div className={`delta ${diff > 0 ? "up" : "down"}`}>
-            {diff > 0 ? "▲" : "▼"} {fmt(Math.abs(diff))} {diff > 0 ? "more" : "less"} than {report.baselineLabel}
+            {fmt(Math.abs(diff))} {diff > 0 ? "more" : "less"} than {report.baselineLabel}
           </div>
         )}
         {projected != null && <div className="muted small">On track for about {fmt(projected)}</div>}
@@ -213,7 +235,7 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
           </div>
         )}
         {(period === "day" || period === "week") && totalBudget && totalBudget.state === "over" && (
-          <div className="delta up">{fmt(totalBudget.spent - totalBudget.limit)} over {monthLabel(budgetMonth)}'s budget</div>
+          <div><div className="delta up">{fmt(totalBudget.spent - totalBudget.limit)} over {monthLabel(budgetMonth)}'s budget</div></div>
         )}
       </div>
 
@@ -225,6 +247,42 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
             highlight={period === "year" ? monthKey(todayStr) : todayStr}
             labelFor={(k) => (k.length === 7 ? monthLabel(k) : shortDate(k))}
           />
+        </div>
+      )}
+
+      {period === "month" && (
+        <div className="card">
+          <h3>Calendar</h3>
+          <SpendCalendar txs={txs} month={monthKey(report.from)} todayStr={todayStr} onDay={setDayDrill} />
+        </div>
+      )}
+
+      {owed && owed.people.length > 0 && (
+        <div className="card">
+          <div className="card-head">
+            <h3>Owed to you</h3>
+            <span className="num">{fmt(owed.total)}</span>
+          </div>
+          <ul className="list owed">
+            {owed.people.map((p) => (
+              <li key={p.name}>
+                <span>
+                  {p.name}
+                  <span className="muted small"> · {p.txs.length === 1 ? p.txs[0].merchant : `${p.txs.length} payments`}</span>
+                </span>
+                <span className="owed-right">
+                  <span className="num">{fmt(p.total)}</span>
+                  <button
+                    className="chip"
+                    onClick={() => confirm(`Mark ${fmt(p.total)} from ${p.name} as paid back?`) && settleOwed(p.txs.map((t) => t.id!))}
+                  >
+                    Paid back
+                  </button>
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="muted small">Only your share of a split bill counts as spending. Split one from any payment's details.</p>
         </div>
       )}
 
@@ -241,6 +299,31 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
               <BudgetRow key={b.key} b={b} onOpen={b.key === "total" ? undefined : () => drillCategory(b.key)} />
             ))}
           </ul>
+        </div>
+      )}
+
+      {period === "month" && goals && (
+        <div className="card">
+          <div className="card-head">
+            <h3>Savings goals</h3>
+            <button className="link small" onClick={() => setGoalId("new")}>
+              New goal
+            </button>
+          </div>
+          {goals.length === 0 ? (
+            <>
+              <p className="muted small">Saving up for something? Set a goal and the app works out how much to put aside each month.</p>
+              <button className="secondary" onClick={() => setGoalId("new")}>
+                Set a goal
+              </button>
+            </>
+          ) : (
+            <ul className="goals">
+              {goals.map((g) => (
+                <GoalRow key={g.id} g={g} todayStr={todayStr} onOpen={() => setGoalId(g.id)} />
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -413,7 +496,48 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
       )}
       {openSub && <SubscriptionSheet sub={openSub} status={subStatus?.[openSub.key]} onClose={() => setSubKey(null)} />}
       {editBudgets && <BudgetSheet onClose={() => setEditBudgets(false)} />}
+      {goalId != null && (goalId === "new" || openGoal) && (
+        <GoalSheet
+          key={goalId}
+          goal={openGoal}
+          onSave={putGoal}
+          onDelete={openGoal ? () => dropGoal(openGoal.id) : undefined}
+          onClose={() => setGoalId(null)}
+        />
+      )}
+      {dayDrill && (
+        <DrillSheet
+          title={`${shortDate(dayDrill)} ${dayDrill.slice(0, 4)}`}
+          subtitle="Spending that day"
+          txs={txs.filter((t) => t.date === dayDrill && t.amount < 0 && isSpendCat(t.categoryId))}
+          onClose={() => setDayDrill(null)}
+        />
+      )}
     </section>
+  );
+}
+
+function GoalRow({ g, todayStr, onOpen }: { g: Goal; todayStr: string; onOpen: () => void }) {
+  const p = goalProgress(g, todayStr);
+  return (
+    <li className="tappable" onClick={onOpen} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onOpen()}>
+      <div className="rank-head">
+        <span className="rank-label">{g.name}</span>
+        <span className="num">
+          {fmt(p.saved)} <span className="muted">/ {fmt(g.target)}</span>
+        </span>
+      </div>
+      <Meter value={p.saved} max={g.target} state="ok" />
+      <div className={`small ${p.overdue ? "warn-text" : p.done ? "pos" : "muted"}`}>
+        {p.done
+          ? "Reached. Well done."
+          : p.overdue
+            ? `${fmt(p.left)} still to go; the date has passed`
+            : p.perMonth != null
+              ? `${fmt(p.left)} to go · put aside about ${fmt(p.perMonth)} a month${p.thisMonth > 0 ? ` (${fmt(p.thisMonth)} so far this month)` : ""}`
+              : `${fmt(p.left)} to go`}
+      </div>
+    </li>
   );
 }
 

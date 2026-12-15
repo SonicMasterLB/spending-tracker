@@ -4,6 +4,8 @@ import { db } from "../db";
 import { shortDate } from "../lib/dates";
 import { fmt, parseAmount } from "../lib/money";
 import { deleteTransaction, renameMerchant, setCategory, updateTransaction } from "../lib/store";
+import { isSpend } from "../lib/categories";
+import { SplitSection } from "./SplitSection";
 import { CategorySelect, Sheet } from "./ui";
 
 export const SOURCE_LABEL = { nlb: "Bank", receipt: "Receipt", manual: "Manual" } as const;
@@ -115,6 +117,8 @@ export function TxSheet({ id, onClose }: { id: number; onClose: () => void }) {
           </label>
         </div>
       )}
+
+      {tx.amount < 0 && isSpend(tx.categoryId) && <SplitSection tx={tx} />}
 
       <label>
         Note
