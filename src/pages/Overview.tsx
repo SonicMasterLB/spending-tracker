@@ -7,6 +7,7 @@ import { SpendCalendar } from "../components/Calendar";
 import { GoalSheet } from "../components/GoalSheet";
 import { DrillSheet } from "../components/DrillSheet";
 import { SubscriptionSheet } from "../components/SubscriptionSheet";
+import Charts from "./Charts";
 import { Meter, Segmented, Spinner } from "../components/ui";
 import { db, getSetting, merchantKey, setSetting, type Transaction } from "../db";
 import { budgetStatus, hasBudgets, NO_BUDGETS, type BudgetLine, type Budgets } from "../lib/budgets";
@@ -82,6 +83,7 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
   // A goal id, "new" for a new goal, or null when no goal sheet is open.
   const [goalId, setGoalId] = useState<string | null>(null);
   const [dayDrill, setDayDrill] = useState<string | null>(null);
+  const [showCharts, setShowCharts] = useState(false);
 
   const todayStr = today();
   const report = useMemo(() => (txs ? periodReport(txs, period, anchor) : null), [txs, period, anchor]);
@@ -241,7 +243,12 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
 
       {report.total > 0 && (
         <div className="card">
-          <h3>{period === "year" ? "By month" : period === "day" ? "Last 14 days" : "By day"}</h3>
+          <div className="card-head">
+            <h3>{period === "year" ? "By month" : period === "day" ? "Last 14 days" : "By day"}</h3>
+            <button className="link" onClick={() => setShowCharts(true)}>
+              More charts
+            </button>
+          </div>
           <BarChart
             data={report.series}
             highlight={period === "year" ? monthKey(todayStr) : todayStr}
@@ -513,6 +520,7 @@ export default function Overview({ onNavigate }: { onNavigate: (t: Tab) => void 
           onClose={() => setDayDrill(null)}
         />
       )}
+      {showCharts && <Charts txs={txs} initialMonth={monthKey(period === "year" ? todayStr : anchor)} todayStr={todayStr} onClose={() => setShowCharts(false)} />}
     </section>
   );
 }
