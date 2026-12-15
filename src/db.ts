@@ -44,6 +44,8 @@ export interface Receipt {
   image?: Blob;
   transactionId?: number;
   createdAt: string;
+  /** Number of a Serbian fiscal receipt read from its QR code, so the same one isn't saved twice. */
+  fiscalNumber?: string;
 }
 
 export interface Statement {

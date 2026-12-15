@@ -244,6 +244,34 @@ await step("Add by hand", async () => {
   if (!amount?.includes("1.200")) fail(`Manual entry of "1.200" saved as ${amount}`);
 });
 
+await step("QR code from the gallery", async () => {
+  // A made-up fiscal receipt QR: 1.234,56 RSD on 10 Dec 2026, receipt QRTEST01-QRTEST01-1001.
+  const pick = async () => {
+    await tab(page, "Add").click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: /Scan a QR code from the gallery/ }).click();
+    await (await chooser).setFiles(new URL("./fiscal-qr.png", import.meta.url).pathname);
+    await page.getByRole("heading", { name: "Fiscal receipt" }).waitFor({ timeout: 15000 });
+  };
+  await pick();
+  await checkWidth(page, "QR receipt");
+  await shot(page, "qr-receipt");
+  const amount = await page.locator('input[inputmode="decimal"]').first().inputValue();
+  if (amount !== "1234,56") fail(`QR receipt amount read as "${amount}", expected 1234,56`);
+  const date = await page.locator('input[type="date"]').first().inputValue();
+  if (date !== "2026-12-10") fail(`QR receipt date read as ${date}, expected 2026-12-10`);
+  await page.getByPlaceholder("e.g. Maxi").fill("Lilly drogerija");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByRole("heading", { name: "Saved" }).waitFor();
+  await page.getByRole("button", { name: "See transactions" }).click();
+  await page.locator(".tx-list li", { hasText: "Lilly drogerija" }).first().waitFor();
+  // The same receipt a second time is refused.
+  await pick();
+  await page.getByText(/You already saved this receipt/).waitFor();
+  if (await page.getByRole("button", { name: "Save", exact: true }).isEnabled()) fail("Saving the same fiscal receipt twice should be blocked");
+  await page.getByRole("button", { name: "Cancel" }).click();
+});
+
 if (INLINE) {
   const wanted = (process.env.E2E_INLINE_SHOTS ?? "month-budgets,month-categories,month-recurring,budget-sheet,transaction-sheet,drill-down").split(",");
   writeFileSync("e2e-inline.json", JSON.stringify(wanted.map((n) => inline.find(([m]) => m === n)).filter(Boolean)));
