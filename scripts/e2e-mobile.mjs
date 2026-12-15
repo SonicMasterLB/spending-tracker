@@ -225,6 +225,36 @@ await step("Spending calendar", async () => {
   if ((await sheets(page)) !== 0) fail("Back should close the day's transactions");
 });
 
+await step("Charts", async () => {
+  await page.getByRole("button", { name: "More charts" }).click();
+  const screen = page.locator(".screen");
+  await screen.waitFor();
+  const cards = await screen.locator(".chart-card").count();
+  if (cards < 7) fail(`Charts screen should show 7 charts, shows ${cards}`);
+  await checkWidth(page, "Charts");
+  await shotAt(page, "charts-top", ".screen .period-nav");
+  // Tapping a month column reads out its amount.
+  const months = screen.locator('[data-chart="months"]');
+  await months.locator(".hit").last().click();
+  if (!(await months.locator(".chart-readout").textContent())?.includes("RSD")) fail("Tapping a month should show its amount");
+  await months.getByRole("button", { name: "Numbers" }).click();
+  await months.locator(".num-table tbody tr").first().waitFor();
+  // Tapping the running-total chart compares one day with last month.
+  const pace = screen.locator('[data-chart="pace"]');
+  await pace.locator("svg").click({ position: { x: 60, y: 60 } });
+  if (!(await pace.locator(".chart-readout").textContent())?.includes("Day")) fail("Tapping the running total should show a day");
+  for (const id of ["categories", "usual", "weekdays", "sizes", "inout"]) {
+    if (!(await screen.locator(`[data-chart="${id}"]`).count())) fail(`Charts screen is missing the ${id} chart`);
+  }
+  if (!(await screen.locator('[data-chart="usual"] .diverging li').count())) fail("Against a usual month should list categories with 4 months of data");
+  await shotAt(page, "charts-mid", '.screen [data-chart="categories"]');
+  await shotAt(page, "charts-low", '.screen [data-chart="weekdays"]');
+  await shotAt(page, "charts-end", '.screen [data-chart="inout"]');
+  await back(page);
+  await screen.waitFor({ state: "detached" });
+  if (!(await tab(page, "Overview").getAttribute("class"))?.includes("active")) fail("Back from Charts should return to the Overview");
+});
+
 await step("Savings goal", async () => {
   await page.getByRole("button", { name: "Set a goal" }).click();
   await page.getByPlaceholder("e.g. New laptop").fill("Laptop");
@@ -339,7 +369,7 @@ await step("QR code from the gallery", async () => {
 });
 
 if (INLINE) {
-  const wanted = (process.env.E2E_INLINE_SHOTS ?? "overview-month,month-calendar,split,goal-sheet,owed").split(",");
+  const wanted = (process.env.E2E_INLINE_SHOTS ?? "charts-top,charts-mid,charts-low,charts-end,overview-month").split(",");
   writeFileSync("e2e-inline.json", JSON.stringify(wanted.map((n) => inline.find(([m]) => m === n)).filter(Boolean)));
 }
 

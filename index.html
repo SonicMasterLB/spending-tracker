@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#4a2fbd" />
+    <!-- Paint the app's own background before the CSS arrives, so start-up never flashes white. -->
+    <style>
+      html { background: #eef0f4; }
+      @media (prefers-color-scheme: dark) { html { background: #12131a; } }
+    </style>
     <link rel="icon" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <title>Spending</title>
