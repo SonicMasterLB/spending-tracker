@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Spinner } from "../components/ui";
 import { ask, type ChatTurn } from "../lib/chat";
 import { describeError } from "../lib/claude";
+import { getSetting, setSetting } from "../db";
 
 const STARTERS = [
   "How much did I spend on food this month, groceries and eating out together?",
@@ -10,37 +11,57 @@ const STARTERS = [
   "How does this week compare to my usual week?",
 ];
 
-// Kept in memory only while the app is open; a fresh visit starts a fresh chat.
-let saved: ChatTurn[] = [];
+// The last chat is saved on the phone so it survives closing the app.
+// "New chat" clears it. Only the newest turns are kept.
+const SAVED_KEY = "chatTurns";
+const MAX_SAVED = 100;
+let saved: ChatTurn[] | null = null;
 
 export default function Ask() {
-  const [turns, setTurns] = useState<ChatTurn[]>(saved);
+  const [turns, setTurns] = useState<ChatTurn[]>(saved ?? []);
+  const [loaded, setLoaded] = useState(saved !== null);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [streaming, setStreaming] = useState("");
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    saved = turns;
+    if (loaded) return;
+    getSetting<ChatTurn[]>(SAVED_KEY, []).then((t) => {
+      saved = t;
+      setTurns(t);
+      setLoaded(true);
+    });
+  }, [loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    saved = turns.slice(-MAX_SAVED);
+    setSetting(SAVED_KEY, saved);
+  }, [turns, loaded]);
+
+  useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [turns, busy]);
+  }, [turns, busy, streaming]);
 
   async function send(text: string) {
     const q = text.trim();
-    if (!q || busy) return;
+    if (!q || busy || !loaded) return;
     setInput("");
     setError("");
     const history = turns;
     setTurns([...history, { role: "user", text: q }]);
     setBusy(true);
     try {
-      const answer = await ask(history, q);
+      const answer = await ask(history, q, setStreaming);
       setTurns((t) => [...t, { role: "assistant", text: answer }]);
     } catch (e) {
       setError(describeError(e));
       setTurns(history); // let them retry the same question
       setInput(q);
     } finally {
+      setStreaming("");
       setBusy(false);
     }
   }
@@ -56,7 +77,7 @@ export default function Ask() {
         )}
       </div>
 
-      {turns.length === 0 && (
+      {loaded && turns.length === 0 && (
         <div className="starters">
           <p className="muted">Ask anything about your spending. Claude looks up the numbers itself.</p>
           {STARTERS.map((s) => (
@@ -73,7 +94,8 @@ export default function Ask() {
             {t.text}
           </div>
         ))}
-        {busy && <Spinner label="Looking through your data…" />}
+        {busy && streaming && <div className="bubble assistant">{streaming}</div>}
+        {busy && !streaming && <Spinner label="Looking through your data…" />}
         {error && <p className="error">{error}</p>}
         <div ref={endRef} />
       </div>
