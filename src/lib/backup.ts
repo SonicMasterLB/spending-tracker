@@ -37,12 +37,19 @@ function base64ToBlob(b64: string, type: string): Blob {
   return new Blob([bytes], { type });
 }
 
-/** Replaces all data with the backup's contents (the API key is kept). */
+/** Replaces all data and settings with the backup's contents. Only this phone's API key is kept. */
 export async function restoreBackup(file: Blob): Promise<number> {
   const data = JSON.parse(await file.text());
   if (data?.app !== "spending-tracker") throw new Error("That isn't a backup from this app.");
   await db.transaction("rw", [db.transactions, db.receipts, db.statements, db.rules, db.settings], async () => {
-    await Promise.all([db.transactions.clear(), db.receipts.clear(), db.statements.clear(), db.rules.clear()]);
+    await Promise.all([
+      db.transactions.clear(),
+      db.receipts.clear(),
+      db.statements.clear(),
+      db.rules.clear(),
+      // Settings made after the backup have to go too, or they'd outlive the restore.
+      db.settings.where("key").notEqual("apiKey").delete(),
+    ]);
     await db.transactions.bulkAdd(data.transactions ?? []);
     await db.receipts.bulkAdd(
       (data.receipts ?? []).map((r: Receipt & { image?: string }) => ({
