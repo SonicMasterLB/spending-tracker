@@ -128,6 +128,44 @@ describe("savings goals", () => {
     await restoreBackup(file);
     expect(await getSetting("goals", [])).toEqual([g]);
   });
+
+  it("disappears when a backup from before it is restored, and the API key on the phone stays", async () => {
+    await setSetting("apiKey", "test-key-on-this-phone");
+    const olderBackup = await exportBackup();
+    expect(await olderBackup.text()).not.toContain("test-key-on-this-phone");
+    await setSetting("goals", [newGoal("Made after the backup", 50000, undefined, "2026-12-02")]);
+    await restoreBackup(olderBackup);
+    expect(await getSetting("goals", [])).toEqual([]);
+    expect(await getSetting("apiKey", "")).toBe("test-key-on-this-phone");
+  });
+});
+
+describe("restoring a backup", () => {
+  it("leaves only the backup's settings and this phone's API key, even if the file has a key in it", async () => {
+    await setSetting("budgets", { total: 40000, categories: {} });
+    const backup = JSON.parse(await (await exportBackup()).text());
+    backup.settings.push({ key: "apiKey", value: "test-key-in-the-file" });
+    await setSetting("apiKey", "test-key-on-this-phone");
+    await setSetting("budgets", { total: 99000, categories: {} });
+    for (const key of ["goals", "subscriptionStatus", "suggestions", "reports"]) await setSetting(key, "made after the backup");
+    await restoreBackup(new Blob([JSON.stringify(backup)]));
+    expect(await db.settings.toArray()).toEqual([
+      { key: "apiKey", value: "test-key-on-this-phone" },
+      { key: "budgets", value: { total: 40000, categories: {} } },
+    ]);
+  });
+
+  it("changes nothing when it fails halfway", async () => {
+    await setSetting("apiKey", "test-key-on-this-phone");
+    await setSetting("budgets", { total: 40000, categories: {} });
+    await db.transactions.add(tx({}));
+    const before = [await db.transactions.toArray(), await db.settings.toArray()];
+    const row = tx({});
+    // The same row twice can't be stored, so the restore stops partway through.
+    const broken = new Blob([JSON.stringify({ app: "spending-tracker", version: 1, transactions: [row, row], settings: [] })]);
+    await expect(restoreBackup(broken)).rejects.toThrow();
+    expect([await db.transactions.toArray(), await db.settings.toArray()]).toEqual(before);
+  });
 });
 
 describe("spending calendar", () => {
