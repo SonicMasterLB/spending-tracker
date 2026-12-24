@@ -200,7 +200,9 @@ describe("removing a statement and importing it again", () => {
     for (let round = 0; round < 2; round++) {
       await deleteStatement(statementId);
       expect(await totals()).toEqual({ rows: 0, spent: 0, owed: 0 });
-      statementId = (await saveStatement(statement, "nov.pdf")).statementId!;
+      const again = await saveStatement(statement, "nov.pdf");
+      expect(again.restored).toBe(1);
+      statementId = again.statementId!;
       expect(await choices("Maxi")).toEqual(mine);
       expect(await choices("Wolt")).toEqual({ categoryId: "delivery" });
       expect(await totals()).toEqual(whole);

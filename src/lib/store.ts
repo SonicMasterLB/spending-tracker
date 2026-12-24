@@ -1,5 +1,6 @@
 import { db, merchantKey, type PaymentMethod, type Receipt, type ReceiptItem, type Transaction } from "../db";
 import { today } from "./dates";
+import { keepChanges, putBackChanges } from "./kept";
 import { findMatch } from "./matching";
 import { round2 } from "./money";
 import {
@@ -17,6 +18,8 @@ export interface ImportResult {
   added: number;
   skipped: number;
   linkedReceipts: number;
+  /** Rows that got back the split, note or category they had before their statement was removed. */
+  restored: number;
   reconciliation: Reconciliation;
 }
 
@@ -46,7 +49,7 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
   const rules = await ruleMap();
   const rows = transactionRows(s);
 
-  return db.transaction("rw", db.transactions, db.statements, db.receipts, async () => {
+  return db.transaction("rw", db.transactions, db.statements, db.receipts, db.settings, async () => {
     const seen = new Map<string, number>();
     const candidates: Transaction[] = rows.map((r) => {
       const base = `${r.bookingDate}|${rowAmount(r)}|${r.description}`;
@@ -73,7 +76,7 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
     const skipped = candidates.length - fresh.length;
 
     // The same statement imported again: nothing to record.
-    if (!fresh.length) return { statementId: null, added: 0, skipped, linkedReceipts: 0, reconciliation };
+    if (!fresh.length) return { statementId: null, added: 0, skipped, linkedReceipts: 0, restored: 0, reconciliation };
 
     const statementId = (await db.statements.add({
       month: s.month,
@@ -100,6 +103,10 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
       linkedReceipts++;
     }
 
+    // If this statement was imported before and removed, your changes to its
+    // rows come back. After the merge, so a receipt's own split or note wins.
+    const restored = await putBackChanges(fresh);
+
     const ids = (await db.transactions.bulkAdd(fresh, { allKeys: true })) as number[];
     for (let i = 0; i < fresh.length; i++) {
       if (fresh[i].receiptId != null) {
@@ -107,23 +114,27 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
       }
     }
 
-    return { statementId, added: fresh.length, skipped, linkedReceipts, reconciliation };
+    return { statementId, added: fresh.length, skipped, linkedReceipts, restored, reconciliation };
   });
 }
 
 /**
  * Undoes a statement import: its bank rows go, and any receipt that was matched
  * to one of them becomes its own transaction again, so nothing is lost and
- * nothing counts twice if the statement is imported again.
+ * nothing counts twice if the statement is imported again. Splits, notes and
+ * hand-picked categories on the other rows are remembered for that import.
  */
 export async function deleteStatement(statementId: number): Promise<number> {
-  return db.transaction("rw", db.transactions, db.receipts, db.statements, async () => {
+  return db.transaction("rw", db.transactions, db.receipts, db.statements, db.settings, async () => {
     const txs = await db.transactions.where("statementId").equals(statementId).toArray();
     await db.transactions.bulkDelete(txs.map((t) => t.id!));
+    const withoutReceipt: Transaction[] = [];
     for (const t of txs) {
-      if (t.receiptId == null) continue;
-      const r = await db.receipts.get(t.receiptId);
-      if (!r) continue;
+      const r = t.receiptId != null ? await db.receipts.get(t.receiptId) : undefined;
+      if (!r) {
+        withoutReceipt.push(t);
+        continue;
+      }
       const id = (await db.transactions.add({
         ...yourChoices(t),
         date: r.date,
@@ -137,6 +148,7 @@ export async function deleteStatement(statementId: number): Promise<number> {
       })) as number;
       await db.receipts.update(r.id!, { transactionId: id });
     }
+    await keepChanges(withoutReceipt);
     await db.statements.delete(statementId);
     return txs.length;
   });

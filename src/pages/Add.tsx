@@ -191,6 +191,7 @@ function StatementFlow({ file, onCancel, onDone }: { file: File; onCancel: () =>
           : `Added ${r.added} transaction${r.added === 1 ? "" : "s"}` +
               (r.skipped ? `, skipped ${r.skipped} already imported` : "") +
               (r.linkedReceipts ? `, matched ${r.linkedReceipts} to scanned receipts` : "") +
+              (r.restored ? `, put your earlier changes back on ${r.restored}` : "") +
               ".",
       );
     } catch (e) {
