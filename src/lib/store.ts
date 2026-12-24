@@ -31,6 +31,16 @@ function awaitsBankRow(t: Transaction): boolean {
   return t.source === "receipt" && t.paymentMethod !== "cash" && t.amount < 0;
 }
 
+/**
+ * What you decided about a purchase yourself. When one transaction takes
+ * another's place (a receipt merged into its bank row, or put back when the
+ * statement is removed), all of this has to move along, splits included.
+ */
+function yourChoices(t: Transaction) {
+  const { categoryId, categoryLocked, note, owedBack, owedBy, owedSettled } = t;
+  return { categoryId, categoryLocked, note, owedBack, owedBy, owedSettled };
+}
+
 export async function saveStatement(s: ExtractedStatement, fileName: string): Promise<ImportResult> {
   const reconciliation = reconcile(s);
   const rules = await ruleMap();
@@ -85,10 +95,7 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
       const match = findMatch(pendingReceiptTx, tx.amount, tx.date);
       if (!match) continue;
       pendingReceiptTx.splice(pendingReceiptTx.indexOf(match), 1);
-      tx.receiptId = match.receiptId;
-      tx.categoryId = match.categoryId;
-      tx.categoryLocked = match.categoryLocked;
-      tx.note = match.note;
+      Object.assign(tx, yourChoices(match), { receiptId: match.receiptId });
       await db.transactions.delete(match.id!);
       linkedReceipts++;
     }
@@ -118,13 +125,11 @@ export async function deleteStatement(statementId: number): Promise<number> {
       const r = await db.receipts.get(t.receiptId);
       if (!r) continue;
       const id = (await db.transactions.add({
+        ...yourChoices(t),
         date: r.date,
         amount: -r.total,
         description: `Receipt: ${r.merchant}`,
         merchant: r.merchant,
-        categoryId: t.categoryId,
-        categoryLocked: t.categoryLocked,
-        note: t.note,
         source: "receipt",
         paymentMethod: r.paymentMethod,
         dedupeKey: `receipt|${r.id}`,
