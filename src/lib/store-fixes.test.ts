@@ -1,7 +1,10 @@
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "../db";
+import { exportBackup, restoreBackup } from "./backup";
 import type { ExtractedStatement } from "./reconcile";
+import { totalSpend } from "./reports";
+import { evenShare, owedSummary, setOwed, settleOwed } from "./split";
 import { deleteStatement, renameMerchant, saveReceipt, saveStatement, setCategory, updateTransaction } from "./store";
 
 const statement: ExtractedStatement = {
@@ -64,6 +67,96 @@ describe("statement imports", () => {
     expect(again.added).toBe(2);
     expect(again.linkedReceipts).toBe(1);
     expect(await db.transactions.count()).toBe(2);
+  });
+});
+
+describe("splits with friends", () => {
+  const dinnerStatement: ExtractedStatement = {
+    month: "2026-11",
+    currency: "RSD",
+    openingBalance: 10000,
+    closingBalance: 6000,
+    rows: [
+      { date: "2026-11-07", bookingDate: "2026-11-09", description: "POS RESTORAN PRIMER", credit: null, debit: 3000, balance: 7000, merchant: "Restoran Primer", categoryId: "dining" },
+      { date: "2026-11-10", bookingDate: "2026-11-10", description: "POS MAXI 0123 BEOGRAD", credit: null, debit: 1000, balance: 6000, merchant: "Maxi", categoryId: "groceries" },
+    ],
+  };
+
+  const dinnerReceipt = {
+    merchant: "Restoran Primer",
+    date: "2026-11-07",
+    total: 3000,
+    paymentMethod: "card" as const,
+    items: [{ name: "Večera", quantity: 1, unitPrice: 3000, total: 3000, categoryId: "dining" }],
+  };
+
+  /** The dinner's one transaction with its split, plus what the whole app counts as spent and still owed. */
+  async function books(receiptId: number) {
+    const txs = await db.transactions.toArray();
+    const dinner = txs.filter((t) => t.receiptId === receiptId);
+    expect(dinner).toHaveLength(1);
+    const { source, amount, owedBack, owedBy, owedSettled } = dinner[0];
+    return { source, amount, owedBack, owedBy, owedSettled, spent: totalSpend(txs), owed: owedSummary(txs).total };
+  }
+
+  it.each([
+    { state: "outstanding", owedSettled: undefined, owed: 2000 },
+    { state: "settled", owedSettled: "2026-11-08", owed: 0 },
+  ])("keeps a split ($state) when its receipt is merged, put back and merged again", async ({ owedSettled, owed }) => {
+    const r = await saveReceipt(dinnerReceipt);
+    await setOwed(r.transactionId, evenShare(3000, 2), "Marko, Ana");
+    if (owedSettled) await settleOwed([r.transactionId], true, owedSettled);
+    const split = { amount: -3000, owedBack: 2000, owedBy: "Marko, Ana", owedSettled, owed };
+    // Your share of the dinner is 1000. The statement adds 1000 of groceries.
+    const asReceipt = { ...split, source: "receipt", spent: 1000 };
+    const asBankRow = { ...split, source: "nlb", spent: 2000 };
+    expect(await books(r.receiptId)).toEqual(asReceipt);
+
+    const first = await saveStatement(dinnerStatement, "nov.pdf");
+    expect(first.linkedReceipts).toBe(1);
+    expect(await books(r.receiptId)).toEqual(asBankRow);
+
+    // The same file again changes nothing.
+    expect((await saveStatement(dinnerStatement, "nov.pdf")).skipped).toBe(2);
+    expect(await books(r.receiptId)).toEqual(asBankRow);
+
+    await deleteStatement(first.statementId!);
+    expect(await books(r.receiptId)).toEqual(asReceipt);
+
+    expect((await saveStatement(dinnerStatement, "nov.pdf")).linkedReceipts).toBe(1);
+    expect(await books(r.receiptId)).toEqual(asBankRow);
+  });
+
+  it("keeps a split made on the bank row when a receipt is added and the statement is removed", async () => {
+    const first = await saveStatement(dinnerStatement, "nov.pdf");
+    const row = (await db.transactions.where("merchant").equals("Restoran Primer").first())!;
+    await setOwed(row.id!, 1500, "Jovan");
+    const r = await saveReceipt(dinnerReceipt);
+    expect(r.linkedToBank).toBe(true);
+    const split = { amount: -3000, owedBack: 1500, owedBy: "Jovan" };
+    expect(await books(r.receiptId)).toEqual({ ...split, source: "nlb", spent: 2500, owed: 1500 });
+
+    // Paid back while it's a bank row: that has to stick too.
+    await settleOwed([row.id!], true, "2026-11-12");
+    const settled = { ...split, owedSettled: "2026-11-12", owed: 0 };
+    expect(await books(r.receiptId)).toEqual({ ...settled, source: "nlb", spent: 2500 });
+
+    await deleteStatement(first.statementId!);
+    expect(await books(r.receiptId)).toEqual({ ...settled, source: "receipt", spent: 1500 });
+
+    await saveStatement(dinnerStatement, "nov.pdf");
+    expect(await books(r.receiptId)).toEqual({ ...settled, source: "nlb", spent: 2500 });
+  });
+
+  it("keeps splits through a backup and restore", async () => {
+    const r = await saveReceipt(dinnerReceipt);
+    await setOwed(r.transactionId, 2000, "Marko, Ana");
+    await settleOwed([r.transactionId], true, "2026-11-08");
+    const before = await books(r.receiptId);
+    const backup = await exportBackup();
+    await db.transactions.clear();
+    await restoreBackup(backup);
+    expect(await books(r.receiptId)).toEqual(before);
   });
 });
 
