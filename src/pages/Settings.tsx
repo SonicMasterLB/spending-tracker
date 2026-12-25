@@ -141,7 +141,7 @@ export default function Settings() {
                 <button
                   className="link small danger-link"
                   onClick={async () => {
-                    if (!confirm(`Remove the ${monthLabel(s.month)} import and its ${s.transactionCount} transactions? Scanned receipts are kept.`)) return;
+                    if (!confirm(`Remove the ${monthLabel(s.month)} import and its ${s.transactionCount} transactions? Scanned receipts are kept. Your splits, notes and category choices come back if you import it again.`)) return;
                     const n = await deleteStatement(s.id!);
                     setStatementMsg(`Removed ${n} transactions. You can import the statement again.`);
                   }}

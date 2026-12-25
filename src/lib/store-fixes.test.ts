@@ -160,6 +160,133 @@ describe("splits with friends", () => {
   });
 });
 
+describe("removing a statement and importing it again", () => {
+  async function bankRow(merchant: string) {
+    return (await db.transactions.where("merchant").equals(merchant).first())!;
+  }
+
+  async function choices(merchant: string) {
+    const { categoryId, categoryLocked, note, owedBack, owedBy, owedSettled } = await bankRow(merchant);
+    return { categoryId, categoryLocked, note, owedBack, owedBy, owedSettled };
+  }
+
+  async function totals() {
+    const txs = await db.transactions.toArray();
+    return { rows: txs.length, spent: totalSpend(txs), owed: owedSummary(txs).total };
+  }
+
+  /** Imports the statement and splits its Maxi row (2199) three ways, so your share is 733. */
+  async function importAndSplit(s = statement) {
+    const { statementId } = await saveStatement(s, "nov.pdf");
+    const { id } = await bankRow("Maxi");
+    await setOwed(id!, evenShare(2199, 2), "Marko, Ana");
+    return { statementId: statementId!, id: id! };
+  }
+
+  it.each([
+    { state: "outstanding", owedSettled: undefined, owed: 1466 },
+    { state: "settled", owedSettled: "2026-11-08", owed: 0 },
+  ])("puts back the split ($state), note and category of a row without a receipt", async ({ owedSettled, owed }) => {
+    let { statementId, id } = await importAndSplit();
+    if (owedSettled) await settleOwed([id], true, owedSettled);
+    await setCategory(id, "home", false);
+    await db.transactions.update(id, { note: "Poklon za stan" });
+    const mine = { categoryId: "home", categoryLocked: true, note: "Poklon za stan", owedBack: 1466, owedBy: "Marko, Ana", owedSettled };
+    const whole = { rows: 2, spent: 1733, owed };
+    expect(await choices("Maxi")).toEqual(mine);
+    expect(await totals()).toEqual(whole);
+
+    // Twice, so it doesn't only work the first time.
+    for (let round = 0; round < 2; round++) {
+      await deleteStatement(statementId);
+      expect(await totals()).toEqual({ rows: 0, spent: 0, owed: 0 });
+      const again = await saveStatement(statement, "nov.pdf");
+      expect(again.restored).toBe(1);
+      statementId = again.statementId!;
+      expect(await choices("Maxi")).toEqual(mine);
+      expect(await choices("Wolt")).toEqual({ categoryId: "delivery" });
+      expect(await totals()).toEqual(whole);
+    }
+    // Once everything is back in place, nothing extra is stored.
+    expect(await db.settings.count()).toBe(0);
+  });
+
+  it("still finds the row when the bank's text is read a little differently", async () => {
+    const { statementId } = await importAndSplit();
+    await deleteStatement(statementId);
+    const [maxi, wolt] = statement.rows;
+    await saveStatement({ ...statement, rows: [{ ...maxi, description: "POS MAXI 123 BEOGRAD RS" }, wolt] }, "nov.pdf");
+    expect((await bankRow("Maxi")).owedBack).toBe(1466);
+    expect(await totals()).toEqual({ rows: 2, spent: 1733, owed: 1466 });
+  });
+
+  it("doesn't guess between two rows with the same date and amount", async () => {
+    const [maxi] = statement.rows;
+    const twins: ExtractedStatement = {
+      ...statement,
+      closingBalance: 5602,
+      rows: [maxi, { ...maxi, description: "POS IDEA 55 BEOGRAD", merchant: "Idea", balance: 5602 }],
+    };
+    const { statementId } = await importAndSplit(twins);
+    await deleteStatement(statementId);
+
+    const reread = { ...twins, rows: twins.rows.map((r) => ({ ...r, description: `${r.description} RS` })) };
+    const second = await saveStatement(reread, "nov.pdf");
+    expect(await totals()).toEqual({ rows: 2, spent: 4398, owed: 0 });
+
+    // The split isn't thrown away: it returns with the row it belongs to.
+    await deleteStatement(second.statementId!);
+    await saveStatement(twins, "nov.pdf");
+    expect((await bankRow("Maxi")).owedBack).toBe(1466);
+    expect((await bankRow("Idea")).owedBack).toBeUndefined();
+    expect(await totals()).toEqual({ rows: 2, spent: 2932, owed: 1466 });
+  });
+
+  it("doesn't bring back a split you removed, or freeze categories you never picked", async () => {
+    const { statementId } = await importAndSplit();
+    await deleteStatement(statementId);
+    const second = await saveStatement(statement, "nov.pdf");
+    await setOwed((await bankRow("Maxi")).id!, 0, "");
+    await deleteStatement(second.statementId!);
+    const [maxi, wolt] = statement.rows;
+    await saveStatement({ ...statement, rows: [{ ...maxi, categoryId: "home" }, wolt] }, "nov.pdf");
+    expect(await choices("Maxi")).toEqual({ categoryId: "home" });
+    expect(await totals()).toEqual({ rows: 2, spent: 3199, owed: 0 });
+  });
+
+  it("adds the split to a receipt scanned in between, unless the receipt has its own", async () => {
+    const { statementId } = await importAndSplit();
+    await deleteStatement(statementId);
+    const r = await saveReceipt(receipt);
+    const second = await saveStatement(statement, "nov.pdf");
+    expect(second.linkedReceipts).toBe(1);
+    const row = await bankRow("Maxi");
+    expect([row.receiptId, row.owedBack, row.owedBy]).toEqual([r.receiptId, 1466, "Marko, Ana"]);
+    expect(await totals()).toEqual({ rows: 2, spent: 1733, owed: 1466 });
+  });
+
+  it("lets a receipt's own split win over the one from the removed row", async () => {
+    const { statementId } = await importAndSplit();
+    await deleteStatement(statementId);
+    const r = await saveReceipt(receipt);
+    await setOwed(r.transactionId, 500, "Jovan");
+    await saveStatement(statement, "nov.pdf");
+    const row = await bankRow("Maxi");
+    expect([row.owedBack, row.owedBy]).toEqual([500, "Jovan"]);
+    expect(await totals()).toEqual({ rows: 2, spent: 2699, owed: 500 });
+  });
+
+  it("keeps them in a backup made before the statement is back", async () => {
+    const { statementId } = await importAndSplit();
+    await deleteStatement(statementId);
+    const backup = await exportBackup();
+    await db.settings.clear();
+    await restoreBackup(backup);
+    await saveStatement(statement, "nov.pdf");
+    expect(await totals()).toEqual({ rows: 2, spent: 1733, owed: 1466 });
+  });
+});
+
 describe("editing", () => {
   it("can change one transaction's category without touching the merchant's others", async () => {
     await saveStatement(statement, "nov.pdf");

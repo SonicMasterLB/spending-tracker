@@ -20,7 +20,7 @@ All data stays on the phone (browser storage). The only thing that leaves it is 
 - **Suggestions.** Rule-based tips (budgets at risk, categories running high, frequent small purchases, recurring charges) plus on-demand suggestions from Claude with concrete cheaper alternatives.
 - **Ask.** Chat with Claude about your spending. Claude looks up the numbers itself with read-only tools over your data; it never gets the full history in one go.
 - **Backup.** Export and restore everything (including receipt photos) as one JSON file. The API key is never included.
-- **Fixing mistakes.** If a statement import went wrong, remove it in Settings and import the PDF again; matched receipts are kept. Scanned and hand-entered amounts and dates can be corrected.
+- **Fixing mistakes.** If a statement import went wrong, remove it in Settings and import the PDF again; matched receipts are kept, and your splits, notes and category choices come back with the import. Scanned and hand-entered amounts and dates can be corrected.
 - **Android.** Installs from Chrome, takes PDFs and photos from the share menu, and the back button closes sheets and steps back to the Overview instead of closing the app.
 
 ## Setup
