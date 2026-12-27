@@ -59,6 +59,8 @@ function shopWords(text: string): string[] {
     .replace(/đ/g, "dj")
     .normalize("NFD")
     .replace(/[\u0300-\u036f'’]/g, "")
+    // Serbian spells x as ks: Maxi is Макси.
+    .replace(/x/g, "ks")
     // "H&M" is one word, not two letters.
     .replace(/\s*&\s*/g, "");
   return (latin.match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 1 && !/^\d+$/.test(w) && !COMMON_WORDS.has(w));
