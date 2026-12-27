@@ -106,7 +106,7 @@ const searchReceiptItems = betaZodTool({
       if ((from && r.date < from) || (to && r.date > to)) continue;
       for (const it of r.items)
         if (it.name.toLowerCase().includes(q))
-          hits.push(`${r.date} | ${r.merchant} | ${it.name} | qty ${it.quantity} | ${it.total} RSD`);
+          hits.push(`${r.date} | ${r.merchant} | ${it.name} | qty ${it.quantity} | ${it.total} RSD${r.refund ? " | returned, money back" : ""}`);
     }
     return hits.length ? hits.slice(0, MAX_ROWS).join("\n") : "No matching receipt items.";
   },

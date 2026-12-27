@@ -209,3 +209,10 @@ export async function readQrFromImage(file: Blob): Promise<string | null> {
     bitmap.close();
   }
 }
+
+/** The fiscal receipt QR code in a photo of a receipt, or null when there's none that can be read. */
+export async function readFiscalQr(photo: Blob): Promise<FiscalQr | null> {
+  const raw = await readQrFromImage(photo).catch(() => null);
+  const qr = raw == null ? null : parseQr(raw);
+  return qr?.kind === "fiscal" ? qr : null;
+}

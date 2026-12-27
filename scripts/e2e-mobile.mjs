@@ -369,17 +369,18 @@ await step("QR code from the gallery", async () => {
 });
 
 /**
- * Makes every picture hold a made-up refund receipt: 500 RSD, today,
- * QRTEST01-QRTEST01-<counter>. It stands in for the phone's barcode reader, so
- * each receipt doesn't need its own picture.
+ * Makes every picture hold a made-up fiscal receipt, a refund unless told
+ * otherwise: 500 RSD, today, QRTEST01-QRTEST01-<counter>. It stands in for the
+ * phone's barcode reader, so each receipt doesn't need its own picture.
  */
-async function picturesHoldRefund(counter) {
+async function picturesHoldReceipt(counter, { refund = true, invoiceType = 0 } = {}) {
   const vl = Buffer.alloc(600);
   vl.write("\x03QRTEST01QRTEST01", 0, "latin1");
   vl.writeUInt32LE(counter, 17);
   vl.writeBigUInt64LE(5_000_000n, 25);
   vl.writeBigUInt64LE(BigInt(Date.now()), 33);
-  vl[42] = 1;
+  vl[41] = invoiceType;
+  vl[42] = refund ? 1 : 0;
   await page.evaluate((rawValue) => {
     window.BarcodeDetector = class {
       detect = async () => [{ rawValue }];
@@ -396,7 +397,7 @@ async function pickPicture(button) {
 }
 
 await step("Refund QR code, tapped twice", async () => {
-  await picturesHoldRefund(2002);
+  await picturesHoldReceipt(2002);
   const pick = async () => {
     await pickPicture(/Scan a QR code from the gallery/);
     await page.getByRole("heading", { name: "Refund receipt" }).waitFor({ timeout: 15000 });
@@ -457,25 +458,26 @@ await step("Refund receipt read by Claude", async () => {
     };
   });
   const claudeReads = (shop) => page.evaluate((shop) => void (window.claude.shop = shop), shop);
-  const saveAndCheck = async (shop, how) => {
+  const saveAndCheck = async (shop, how, refund = true) => {
     await page.getByRole("heading", { name: /^Check the/ }).waitFor({ timeout: 15000 });
-    await checkWidth(page, `Refund ${how}`);
+    await checkWidth(page, `Receipt ${how}`);
     await page.getByRole("button", { name: /^Save (receipt|refund)$/ }).click();
     await page.getByRole("heading", { name: "Saved" }).waitFor();
     await page.getByRole("button", { name: "See transactions" }).click();
     const row = page.locator(".tx-list li", { hasText: shop }).first();
     await row.waitFor();
     const amount = row.locator(".num");
-    if (!(await amount.getAttribute("class"))?.includes("pos")) fail(`A 500 refund ${how} is saved as ${await amount.textContent()}, not as money back`);
+    const back = !!(await amount.getAttribute("class"))?.includes("pos");
+    if (back !== refund) fail(`A 500 ${refund ? "refund" : "purchase"} ${how} is saved as ${await amount.textContent()}`);
   };
 
-  await picturesHoldRefund(2003);
+  await picturesHoldReceipt(2003);
   await claudeReads("Sport Vision");
   await pickPicture(/Scan a QR code from the gallery/);
   await page.getByRole("button", { name: /Let Claude read the shop and items/ }).click();
   await saveAndCheck("Sport Vision", "read by Claude from the QR screen");
 
-  await picturesHoldRefund(2004);
+  await picturesHoldReceipt(2004);
   await claudeReads("Planeta Sport");
   await pickPicture(/Scan a receipt/);
   await saveAndCheck("Planeta Sport", "photographed with Scan a receipt");
@@ -487,7 +489,27 @@ await step("Refund receipt read by Claude", async () => {
   if (!(await page.getByText(/You already saved this receipt/).count())) fail("The same refund photographed twice should be refused");
   if ((await page.evaluate(() => window.claude.calls)) !== calls) fail("A receipt that's already saved shouldn't be sent to Claude");
   await page.getByRole("button", { name: /^(Back|Cancel)$/ }).click();
+
+  // A purchase stays a purchase, and its QR code is known afterwards.
+  await picturesHoldReceipt(2005, { refund: false });
+  await claudeReads("Knjizara Primer");
+  await pickPicture(/Scan a receipt/);
+  await saveAndCheck("Knjizara Primer", "photographed with Scan a receipt", false);
+  await pickPicture(/Scan a QR code from the gallery/);
+  await page.getByText(/You already saved this receipt/).waitFor({ timeout: 15000 });
+  await page.getByRole("button", { name: "Cancel" }).click();
+
+  // A till's training receipt isn't saved this way either.
+  await picturesHoldReceipt(2006, { refund: false, invoiceType: 3 });
+  await pickPicture(/Scan a receipt/);
+  await page.getByText(/This is a training receipt/).waitFor({ timeout: 15000 });
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+
+  // The same with a real picture: this one was saved from its QR code above.
   await page.evaluate(() => delete window.BarcodeDetector);
+  await pickPicture(/Scan a receipt/);
+  await page.getByText(/You already saved this receipt/).waitFor({ timeout: 15000 });
+  await page.getByRole("button", { name: "Back", exact: true }).click();
 });
 
 if (INLINE) {

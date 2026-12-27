@@ -250,7 +250,8 @@ export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: 
   }
 
   const recent = inRange(txs, addDays(todayStr, -89), todayStr);
-  const recentReceipts = receipts.filter((r) => r.date >= addDays(todayStr, -89));
+  // What you returned isn't something you buy.
+  const recentReceipts = receipts.filter((r) => !r.refund && r.date >= addDays(todayStr, -89));
   const items = new Map<string, { total: number; count: number; categoryId: string }>();
   for (const r of recentReceipts)
     for (const it of r.items) {
@@ -290,6 +291,6 @@ export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: 
       .map(([name, v]) => ({ name, total: round2(v.total), count: v.count, categoryId: v.categoryId }))
       .sort((a, b) => b.total - a.total)
       .slice(0, 30),
-    cashReceiptsCount: recentReceipts.filter((r) => r.paymentMethod === "cash" && !r.refund).length,
+    cashReceiptsCount: recentReceipts.filter((r) => r.paymentMethod === "cash").length,
   };
 }

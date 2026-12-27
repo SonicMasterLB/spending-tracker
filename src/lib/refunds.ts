@@ -1,4 +1,4 @@
-import { db, type PaymentMethod, type Receipt, type Transaction } from "../db";
+import { db, type PaymentMethod, type Receipt, type ReceiptItem, type Transaction } from "../db";
 import { isSpend } from "./categories";
 import { shortDate, today } from "./dates";
 import { pairRefunds } from "./matching";
@@ -38,6 +38,8 @@ export interface RefundInput {
   categoryPicked?: boolean;
   /** Fiscal receipt number from the QR code. */
   fiscalNumber: string;
+  /** What was returned, when the receipt itself was read. */
+  items?: ReceiptItem[];
 }
 
 export interface RefundResult {
@@ -47,8 +49,8 @@ export interface RefundResult {
   unsure: boolean;
 }
 
-/** Saves a refund scanned from a fiscal receipt's QR code. */
-export async function saveRefund(r: RefundInput): Promise<RefundResult> {
+/** Saves a refund from a fiscal receipt whose QR code was read. */
+export async function saveRefund(r: RefundInput, image?: Blob): Promise<RefundResult> {
   const date = r.date || today();
   const total = round2(r.total);
   return db.transaction("rw", db.transactions, db.receipts, async () => {
@@ -58,7 +60,8 @@ export async function saveRefund(r: RefundInput): Promise<RefundResult> {
       merchant: r.merchant,
       total,
       paymentMethod: r.paymentMethod,
-      items: [],
+      items: r.items ?? [],
+      image,
       createdAt: new Date().toISOString(),
       fiscalNumber: r.fiscalNumber,
       refund: true,
@@ -148,9 +151,11 @@ async function link(scan: Transaction, row: Transaction): Promise<void> {
       refund: true,
     })) as number);
 
-  // A category you picked wins, the bank row's first. Otherwise the bank row
-  // keeps its own, unless that one would leave the refund out of your spending.
-  const keepsCategory = row.categoryLocked || (!scan.categoryLocked && isSpend(row.categoryId));
+  // A category you picked wins, the bank row's first, and then what was
+  // returned, as it does for purchases. Otherwise the bank row keeps its own,
+  // unless that one would leave the refund out of your spending.
+  const hasItems = !!(await db.receipts.get(receiptId))?.items.length;
+  const keepsCategory = row.categoryLocked || (!scan.categoryLocked && !hasItems && isSpend(row.categoryId));
   // The number is on the receipt now, so an old entry's text isn't needed.
   const scanNote = fiscalNumber && scan.note === scan.description ? undefined : scan.note;
   const notes = [...new Set([row.note, scanNote].filter((n) => n))];

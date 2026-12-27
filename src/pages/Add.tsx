@@ -7,9 +7,9 @@ import { compressImage, describeError, extractReceipt, extractStatement } from "
 import { monthLabel, shortDate, today } from "../lib/dates";
 import { fmt, parseAmount, round2 } from "../lib/money";
 import { reconcile, rowAmount, transactionRows, type ExtractedStatement } from "../lib/reconcile";
-import { parseQr, readQrFromImage, type QrContent } from "../lib/qr";
-import { findFiscalReceipt, saveRefund, type RefundResult } from "../lib/refunds";
-import { addManual, categoryForMerchant, saveReceipt, saveStatement } from "../lib/store";
+import { parseQr, readFiscalQr, readQrFromImage, type FiscalQr, type QrContent } from "../lib/qr";
+import { findFiscalReceipt, refuseSavedTwice, saveRefund, type RefundResult } from "../lib/refunds";
+import { addManual, categoryForMerchant, dominantCategory, saveReceipt, saveStatement } from "../lib/store";
 
 type Mode = "menu" | "statement" | "receipt" | "manual" | "qr";
 
@@ -276,6 +276,7 @@ function StatementFlow({ file, onCancel, onDone }: { file: File; onCancel: () =>
 
 function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => void; onDone: () => void }) {
   const [image, setImage] = useState<Blob | null>(null);
+  const [qr, setQr] = useState<FiscalQr | null>(null);
   const [merchant, setMerchant] = useState("");
   const [date, setDate] = useState(today());
   const [total, setTotal] = useState("");
@@ -296,20 +297,30 @@ function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => v
       try {
         const jpeg = await compressImage(file);
         setImage(jpeg);
+        // The receipt's QR code says for certain whether this is a refund, how
+        // much and when, and which receipt it is. Claude only has the printed text.
+        const code = await readFiscalQr(file);
+        if (code && notAPurchase(code)) throw new Error(INVOICE_NOTE[code.invoiceType!]);
+        if (code) await refuseSavedTwice(code.receiptNumber);
         const r = await extractReceipt(jpeg);
         if (running.current !== attempt) return;
+        setQr(code);
         setMerchant(r.merchant);
-        if (r.date) setDate(r.date);
-        setTotal(String(r.total).replace(".", ","));
+        const day = code?.date ?? r.date;
+        if (day) setDate(day);
+        // A refund may print its amounts with a minus.
+        const plain = (n: number) => (isRefund(code) ? Math.abs(n) : n);
+        setTotal(String(code?.total ?? plain(r.total)).replace(".", ","));
         setPayment(r.paymentMethod);
-        setItems(r.items.map((it, k) => ({ ...it, _k: k })));
+        setItems(r.items.map((it, k) => ({ ...it, unitPrice: plain(it.unitPrice), total: plain(it.total), _k: k })));
       } catch (e) {
         if (running.current === attempt) setError(describeError(e));
       }
     })();
   }, [file, attempt]);
 
-  if (error)
+  // Once it's saved, a second tap that was refused isn't worth showing.
+  if (error && !result)
     return (
       <section className="page">
         <h1>Receipt</h1>
@@ -341,6 +352,7 @@ function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => v
       </section>
     );
 
+  const refund = isRefund(qr);
   const totalValue = parseAmount(total);
   const itemsSum = round2(items.reduce((s, it) => s + it.total, 0));
   const sumOff = Number.isFinite(totalValue) && Math.abs(itemsSum - totalValue) > 1;
@@ -356,7 +368,27 @@ function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => v
         total: x.total,
         categoryId: x.categoryId,
       }));
-      const r = await saveReceipt({ merchant: merchant.trim(), date, total: totalValue, paymentMethod: payment, items: clean }, image ?? undefined);
+      const shop = merchant.trim();
+      if (refund) {
+        const r = await saveRefund(
+          {
+            merchant: shop,
+            date,
+            total: totalValue,
+            paymentMethod: payment,
+            categoryId: (await categoryForMerchant(shop)) ?? dominantCategory(clean),
+            fiscalNumber: qr!.receiptNumber,
+            items: clean,
+          },
+          image ?? undefined,
+        );
+        setResult(refundMessage(r, payment));
+        return;
+      }
+      const r = await saveReceipt(
+        { merchant: shop, date, total: totalValue, paymentMethod: payment, items: clean, fiscalNumber: qr?.receiptNumber },
+        image ?? undefined,
+      );
       setResult(
         r.linkedToBank
           ? "Matched to the card payment already imported from your statement, so it's counted once."
@@ -373,7 +405,8 @@ function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => v
 
   return (
     <section className="page">
-      <h1>Check the receipt</h1>
+      <h1>{refund ? "Check the refund" : "Check the receipt"}</h1>
+      {refund && <p className="warn-text">This is a refund, so it's saved as money back.</p>}
       <div className="form">
         <label>
           Shop
@@ -436,7 +469,7 @@ function ReceiptFlow({ file, onCancel, onDone }: { file: File; onCancel: () => v
       <div className="sticky-actions">
         <button onClick={onCancel}>Cancel</button>
         <button className="primary" onClick={save} disabled={saving || !merchant.trim() || !(totalValue > 0)}>
-          {saving ? "Saving…" : "Save receipt"}
+          {saving ? "Saving…" : refund ? "Save refund" : "Save receipt"}
         </button>
       </div>
     </section>
@@ -532,6 +565,11 @@ const INVOICE_NOTE: Record<number, string> = {
   3: "This is a training receipt from a till in test mode, not a purchase, so it isn't saved as spending.",
   4: "This is an advance payment receipt.",
 };
+
+/** Pro forma and training receipts. */
+const notAPurchase = (qr: FiscalQr) => qr.invoiceType === 1 || qr.invoiceType === 3;
+
+const isRefund = (qr: FiscalQr | null) => qr?.transactionType === 1;
 
 function QrFlow({
   file,
@@ -741,8 +779,7 @@ function FiscalForm({
     findFiscalReceipt(qr.receiptNumber).then((r) => setAlready(r ? `${r.merchant}, ${shortDate(r.date)}` : null));
   }, [qr.receiptNumber]);
 
-  const refund = qr.transactionType === 1;
-  const notAPurchase = qr.invoiceType === 1 || qr.invoiceType === 3;
+  const refund = isRefund(qr);
   if (result) return <Saved text={result} onDone={onDone} />;
 
   async function save() {
@@ -800,7 +837,7 @@ function FiscalForm({
       </button>
       <div className="sticky-actions">
         <button onClick={onCancel}>Cancel</button>
-        <button className="primary" onClick={save} disabled={saving || !f.valid || !!already || notAPurchase}>
+        <button className="primary" onClick={save} disabled={saving || !f.valid || !!already || notAPurchase(qr)}>
           {saving ? "Saving…" : "Save"}
         </button>
       </div>
