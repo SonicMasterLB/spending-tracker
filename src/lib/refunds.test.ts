@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "../db";
 import { exportBackup, restoreBackup } from "./backup";
 import type { ExtractedStatement, StatementRow } from "./reconcile";
-import { saveRefund, type RefundInput } from "./refunds";
+import { sameShop } from "./matching";
+import { findFiscalReceipt, saveRefund, type RefundInput } from "./refunds";
 import { totalSpend } from "./reports";
 import { owedSummary, setOwed } from "./split";
 import { addManual, deleteStatement, deleteTransaction, saveReceipt, saveStatement, setCategory } from "./store";
@@ -50,9 +51,14 @@ const moneyBack = () => db.transactions.filter((t) => t.amount > 0).toArray();
 
 /** The two ways a scan and its statement can arrive. */
 async function arrive(order: "scan first" | "statement first", scans: RefundInput[], s: ExtractedStatement) {
-  if (order === "statement first") await saveStatement(s, "nov.pdf");
-  for (const r of scans) await saveRefund(r);
-  if (order === "scan first") await saveStatement(s, "nov.pdf");
+  let imported = order === "statement first" ? await saveStatement(s, "nov.pdf") : undefined;
+  let scanned;
+  for (const r of scans) scanned = await saveRefund(r);
+  imported ??= await saveStatement(s, "nov.pdf");
+  // What the screen for the last step says.
+  return order === "scan first"
+    ? { linked: imported.linkedReceipts, unsure: imported.unsureRefunds }
+    : { linked: Number(scanned!.linkedToBank), unsure: Number(scanned!.unsure) };
 }
 
 const ORDERS = [{ order: "scan first" }, { order: "statement first" }] as const;
@@ -63,8 +69,10 @@ beforeEach(async () => {
 
 describe("scanning the same refund twice", () => {
   it("saves it once", async () => {
+    expect(await findFiscalReceipt(FISCAL)).toBeUndefined();
     await saveRefund(refund);
-    await saveRefund(refund).catch(() => {});
+    expect(await findFiscalReceipt(FISCAL)).toMatchObject({ merchant: "Zara", date: "2026-11-10" });
+    await expect(saveRefund(refund)).rejects.toThrow("You already saved this receipt (Zara, 10 Nov).");
     expect(await books()).toEqual({ rows: 1, spent: -500 });
   });
 
@@ -103,7 +111,7 @@ describe("scanning the same refund twice", () => {
 
 describe("a card refund and its bank row", () => {
   it.each(ORDERS)("count once ($order)", async ({ order }) => {
-    await arrive(order, [refund], november);
+    expect(await arrive(order, [refund], november)).toEqual({ linked: 1, unsure: 0 });
     expect(await books()).toEqual({ rows: 2, spent: 2500 });
     const [row] = await moneyBack();
     expect(row).toMatchObject({ source: "nlb", amount: 500, date: "2026-11-12", categoryId: "shopping" });
@@ -127,6 +135,24 @@ describe("a card refund and its bank row", () => {
     await importNovember();
     expect(await books()).toEqual({ rows: 2, spent: 2500 });
     expect((await db.receipts.toArray())[0]).toMatchObject({ fiscalNumber: FISCAL, total: 500 });
+    // The number moved to the receipt, so the old entry's text is gone.
+    expect((await moneyBack())[0].note).toBeUndefined();
+  });
+
+  it.each(ORDERS)("take the category you picked, or else the bank row's ($order)", async ({ order }) => {
+    const scan = { ...refund, categoryId: "other" };
+    await arrive(order, [scan], november);
+    expect((await moneyBack())[0].categoryId).toBe("shopping");
+    await Promise.all(db.tables.map((t) => t.clear()));
+    await arrive(order, [{ ...scan, categoryPicked: true }], november);
+    expect((await moneyBack())[0]).toMatchObject({ categoryId: "other", categoryLocked: true });
+  });
+
+  it("keep a note made while the refund was waiting", async () => {
+    await saveRefund(refund);
+    await db.transactions.update((await moneyBack())[0].id!, { note: "Vraćena jakna" });
+    await importNovember();
+    expect((await moneyBack())[0].note).toBe("Vraćena jakna");
   });
 
   it.each(ORDERS)("pick the right shop when another refund has the same amount ($order)", async ({ order }) => {
@@ -140,7 +166,8 @@ describe("a card refund and its bank row", () => {
 
 describe("refunds that must stay apart", () => {
   it.each(ORDERS)("the same amount from another shop ($order)", async ({ order }) => {
-    await arrive(order, [refund], statement([purchaseRow, { ...refundRow, description: "POVRACAJ SPORT VISION NIS", merchant: "Sport Vision" }]));
+    const said = await arrive(order, [refund], statement([purchaseRow, { ...refundRow, description: "POVRACAJ SPORT VISION NIS", merchant: "Sport Vision" }]));
+    expect(said).toEqual({ linked: 0, unsure: 1 });
     expect(await books()).toEqual({ rows: 3, spent: 2000 });
     expect((await moneyBack()).map((t) => t.source).sort()).toEqual(["nlb", "receipt"]);
   });
@@ -149,12 +176,12 @@ describe("refunds that must stay apart", () => {
     { when: "before the refund was made", date: "2026-11-09" },
     { when: "more than two weeks later", date: "2026-11-25" },
   ])("a bank row from $when", async ({ date }) => {
-    await arrive("scan first", [refund], statement([purchaseRow, { ...refundRow, date }]));
+    expect(await arrive("scan first", [refund], statement([purchaseRow, { ...refundRow, date }]))).toEqual({ linked: 0, unsure: 0 });
     expect(await books()).toEqual({ rows: 3, spent: 2000 });
   });
 
   it.each(ORDERS)("a cash refund ($order)", async ({ order }) => {
-    await arrive(order, [{ ...refund, paymentMethod: "cash" }], november);
+    expect(await arrive(order, [{ ...refund, paymentMethod: "cash" }], november)).toEqual({ linked: 0, unsure: 0 });
     // 500 in cash, and another 500 on the card.
     expect(await books()).toEqual({ rows: 3, spent: 2000 });
     expect((await moneyBack()).map((t) => t.paymentMethod).sort()).toEqual(["card", "cash"]);
@@ -165,7 +192,7 @@ describe("refunds that could be more than one bank row", () => {
   const twoRows = statement([purchaseRow, refundRow, { ...refundRow, date: "2026-11-14" }]);
 
   it.each(ORDERS)("aren't guessed at ($order)", async ({ order }) => {
-    await arrive(order, [refund], twoRows);
+    expect(await arrive(order, [refund], twoRows)).toEqual({ linked: 0, unsure: 1 });
     const back = await moneyBack();
     expect(back.filter((t) => t.source === "nlb").every((t) => t.receiptId == null)).toBe(true);
     expect(back.filter((t) => t.source === "receipt")).toHaveLength(1);
@@ -177,7 +204,8 @@ describe("refunds that could be more than one bank row", () => {
   });
 
   it("aren't guessed at when two scans fit one row", async () => {
-    await arrive("scan first", [refund, { ...refund, fiscalNumber: "AB12CD34-EF56GH78-2" }], november);
+    const said = await arrive("scan first", [refund, { ...refund, fiscalNumber: "AB12CD34-EF56GH78-2" }], november);
+    expect(said).toEqual({ linked: 0, unsure: 2 });
     const back = await moneyBack();
     expect(back.map((t) => t.source).sort()).toEqual(["nlb", "receipt", "receipt"]);
     expect(back.find((t) => t.source === "nlb")!.receiptId).toBeUndefined();
@@ -246,6 +274,29 @@ describe("removing a statement and importing it again", () => {
       expect(await books()).toEqual(whole);
       expect(owedSummary(await db.transactions.toArray()).total).toBe(1000);
     }
+  });
+});
+
+describe("sameShop", () => {
+  it.each([
+    ["Zara", "Zara", "POS ZARA DELTA CITY BEOGRAD"],
+    ["Макси", "MAXI 0123", "POS MAXI 0123 BEOGRAD"],
+    ["Maxi Vračar", "Maxi", "POS MAXI 0123 BEOGRAD"],
+    ["H&M", "H & M", "H & M 045 NOVI SAD"],
+    ["Čarobni Đak d.o.o.", "CAROBNI DJAK", "CAROBNI DJAK DOO"],
+    ["dm", "DM Drogerie Markt", "DM DROGERIE MARKT 31"],
+  ])("%s is %s", (name, merchant, description) => {
+    expect(sameShop(name, { merchant, description })).toBe(true);
+  });
+
+  it.each([
+    ["Zara", "Sport Vision", "POVRACAJ SPORT VISION NIS"],
+    ["Max", "Maxi", "POS MAXI 0123 BEOGRAD"],
+    // Words any row could have don't name a shop.
+    ["Povraćaj Beograd", "Maxi", "POVRACAJ MAXI BEOGRAD"],
+    ["123", "Maxi", "POS MAXI 123 BEOGRAD"],
+  ])("%s isn't %s", (name, merchant, description) => {
+    expect(sameShop(name, { merchant, description })).toBe(false);
   });
 });
 

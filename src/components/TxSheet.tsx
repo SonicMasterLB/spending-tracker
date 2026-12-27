@@ -128,7 +128,7 @@ export function TxSheet({ id, onClose }: { id: number; onClose: () => void }) {
       {receipt && (
         <div className="receipt-box">
           {receipt.items.length > 0 && <h3>Receipt items</h3>}
-          {receipt.fiscalNumber && <p className="muted small">Fiscal receipt {receipt.fiscalNumber}</p>}
+          {receipt.fiscalNumber && <p className="muted small">{receipt.refund ? "Refund, fiscal" : "Fiscal"} receipt {receipt.fiscalNumber}</p>}
           <ul className="list">
             {receipt.items.map((it, i) => (
               <li key={i}>

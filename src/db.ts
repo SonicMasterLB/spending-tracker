@@ -52,6 +52,10 @@ export interface Receipt {
   createdAt: string;
   /** Number of a Serbian fiscal receipt read from its QR code, so the same one isn't saved twice. */
   fiscalNumber?: string;
+  /** Money back rather than a purchase. The total is positive either way. */
+  refund?: boolean;
+  /** dedupeKey of the bank row a refund was matched to, so it finds that row again if the statement is removed and reimported. */
+  bankKey?: string;
 }
 
 export interface Statement {
