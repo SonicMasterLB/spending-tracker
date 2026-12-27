@@ -3,6 +3,7 @@ import { today } from "./dates";
 import { keepChanges, putBackChanges } from "./kept";
 import { findMatch } from "./matching";
 import { round2 } from "./money";
+import { matchRefunds, refuseSavedTwice } from "./refunds";
 import {
   dedupeKey,
   reconcile,
@@ -18,6 +19,8 @@ export interface ImportResult {
   added: number;
   skipped: number;
   linkedReceipts: number;
+  /** Scanned refunds that might be one of the new rows, but not surely enough to merge them. */
+  unsureRefunds: number;
   /** Rows that got back the split, note or category they had before their statement was removed. */
   restored: number;
   reconciliation: Reconciliation;
@@ -76,7 +79,7 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
     const skipped = candidates.length - fresh.length;
 
     // The same statement imported again: nothing to record.
-    if (!fresh.length) return { statementId: null, added: 0, skipped, linkedReceipts: 0, restored: 0, reconciliation };
+    if (!fresh.length) return { statementId: null, added: 0, skipped, linkedReceipts: 0, unsureRefunds: 0, restored: 0, reconciliation };
 
     const statementId = (await db.statements.add({
       month: s.month,
@@ -114,7 +117,11 @@ export async function saveStatement(s: ExtractedStatement, fileName: string): Pr
       }
     }
 
-    return { statementId, added: fresh.length, skipped, linkedReceipts, restored, reconciliation };
+    const refunds = await matchRefunds();
+    linkedReceipts += refunds.linked.size;
+    const unsureRefunds = [...refunds.unsure.values()].filter((maybe) => maybe.some((id) => ids.includes(id))).length;
+
+    return { statementId, added: fresh.length, skipped, linkedReceipts, unsureRefunds, restored, reconciliation };
   });
 }
 
@@ -138,8 +145,8 @@ export async function deleteStatement(statementId: number): Promise<number> {
       const id = (await db.transactions.add({
         ...yourChoices(t),
         date: r.date,
-        amount: -r.total,
-        description: `Receipt: ${r.merchant}`,
+        amount: r.refund ? r.total : -r.total,
+        description: `${r.refund ? "Refund" : "Receipt"}: ${r.merchant}`,
         merchant: r.merchant,
         source: "receipt",
         paymentMethod: r.paymentMethod,
@@ -195,6 +202,7 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
   const categoryId = r.categoryId ?? rules.get(merchantKey(r.merchant)) ?? dominantCategory(r.items);
 
   return db.transaction("rw", db.transactions, db.receipts, async () => {
+    if (r.fiscalNumber) await refuseSavedTwice(r.fiscalNumber);
     const receipt: Receipt = {
       date,
       merchant: r.merchant,
@@ -240,11 +248,6 @@ export async function saveReceipt(r: ReceiptInput, image?: Blob): Promise<Receip
     await db.receipts.update(receiptId, { transactionId });
     return { receiptId, transactionId, linkedToBank: false };
   });
-}
-
-/** A receipt already saved from the same fiscal QR code, if any. */
-export async function findFiscalReceipt(fiscalNumber: string): Promise<Receipt | undefined> {
-  return db.receipts.filter((r) => r.fiscalNumber === fiscalNumber).first();
 }
 
 /** The category remembered for a merchant, if you've set one before. */

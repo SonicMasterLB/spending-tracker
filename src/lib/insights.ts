@@ -290,6 +290,6 @@ export function buildSummary(txs: Transaction[], receipts: Receipt[], todayStr: 
       .map(([name, v]) => ({ name, total: round2(v.total), count: v.count, categoryId: v.categoryId }))
       .sort((a, b) => b.total - a.total)
       .slice(0, 30),
-    cashReceiptsCount: recentReceipts.filter((r) => r.paymentMethod === "cash").length,
+    cashReceiptsCount: recentReceipts.filter((r) => r.paymentMethod === "cash" && !r.refund).length,
   };
 }

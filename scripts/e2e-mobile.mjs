@@ -368,6 +368,49 @@ await step("QR code from the gallery", async () => {
   await page.getByRole("button", { name: "Cancel" }).click();
 });
 
+await step("Refund QR code, tapped twice", async () => {
+  // A made-up refund receipt: 500 RSD, today, QRTEST01-QRTEST01-2002. The
+  // phone's barcode reader is stood in for, so it doesn't need its own picture.
+  const vl = Buffer.alloc(600);
+  vl.write("\x03QRTEST01QRTEST01", 0, "latin1");
+  vl.writeUInt32LE(2002, 17);
+  vl.writeBigUInt64LE(5_000_000n, 25);
+  vl.writeBigUInt64LE(BigInt(Date.now()), 33);
+  vl[42] = 1;
+  await page.evaluate((rawValue) => {
+    window.BarcodeDetector = class {
+      detect = async () => [{ rawValue }];
+    };
+  }, `https://suf.purs.gov.rs/v/?vl=${encodeURIComponent(vl.toString("base64"))}`);
+  const pick = async () => {
+    await tab(page, "Add").click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: /Scan a QR code from the gallery/ }).click();
+    await (await chooser).setFiles(new URL("./fiscal-qr.png", import.meta.url).pathname);
+    await page.getByRole("heading", { name: "Refund receipt" }).waitFor({ timeout: 15000 });
+  };
+  await pick();
+  await checkWidth(page, "QR refund");
+  await page.getByPlaceholder("e.g. Maxi").fill("Zara");
+  await page.getByRole("button", { name: "Save", exact: true }).evaluate((b) => {
+    b.click();
+    b.click();
+  });
+  await page.getByRole("heading", { name: "Saved" }).waitFor();
+  await shot(page, "qr-refund-saved");
+  await page.getByRole("button", { name: "See transactions" }).click();
+  const rows = page.locator(".tx-list li", { hasText: "Zara" });
+  await rows.first().waitFor();
+  if ((await rows.count()) !== 1) fail(`A refund tapped twice was saved ${await rows.count()} times`);
+  const amount = await rows.first().locator(".num.pos").textContent();
+  if (!amount?.includes("500")) fail(`Refund of 500 shows as ${amount}`);
+  await pick();
+  await page.getByText(/You already saved this receipt/).waitFor();
+  if (await page.getByRole("button", { name: "Save", exact: true }).isEnabled()) fail("Saving the same refund twice should be blocked");
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.evaluate(() => delete window.BarcodeDetector);
+});
+
 if (INLINE) {
   const wanted = (process.env.E2E_INLINE_SHOTS ?? "charts-top,charts-mid,charts-low,charts-end,overview-month").split(",");
   writeFileSync("e2e-inline.json", JSON.stringify(wanted.map((n) => inline.find(([m]) => m === n)).filter(Boolean)));

@@ -8,7 +8,8 @@ import { monthLabel, shortDate, today } from "../lib/dates";
 import { fmt, parseAmount, round2 } from "../lib/money";
 import { reconcile, rowAmount, transactionRows, type ExtractedStatement } from "../lib/reconcile";
 import { parseQr, readQrFromImage, type QrContent } from "../lib/qr";
-import { addManual, categoryForMerchant, findFiscalReceipt, saveReceipt, saveStatement } from "../lib/store";
+import { findFiscalReceipt, saveRefund, type RefundResult } from "../lib/refunds";
+import { addManual, categoryForMerchant, saveReceipt, saveStatement } from "../lib/store";
 
 type Mode = "menu" | "statement" | "receipt" | "manual" | "qr";
 
@@ -192,7 +193,10 @@ function StatementFlow({ file, onCancel, onDone }: { file: File; onCancel: () =>
               (r.skipped ? `, skipped ${r.skipped} already imported` : "") +
               (r.linkedReceipts ? `, matched ${r.linkedReceipts} to scanned receipts` : "") +
               (r.restored ? `, put your earlier changes back on ${r.restored}` : "") +
-              ".",
+              "." +
+              (r.unsureRefunds
+                ? ` ${r.unsureRefunds} scanned refund${r.unsureRefunds === 1 ? "" : "s"} might also be in this statement, but the match isn't certain, so both count. If it's the same money, delete the scanned refund in Activity.`
+                : ""),
       );
     } catch (e) {
       setError(describeError(e));
@@ -684,7 +688,7 @@ function useExpenseFields(init: { merchant: string; date: string | null; amount:
       </label>
     </div>
   );
-  return { merchant: merchant.trim(), date, value, categoryId, payment, fields, valid: !!merchant.trim() && value > 0 };
+  return { merchant: merchant.trim(), date, value, categoryId, categoryPicked: categoryTouched, payment, fields, valid: !!merchant.trim() && value > 0 };
 }
 
 function savedMessage(r: { linkedToBank: boolean }, payment: PaymentMethod) {
@@ -693,6 +697,15 @@ function savedMessage(r: { linkedToBank: boolean }, payment: PaymentMethod) {
     : payment === "cash"
       ? "Saved as cash spending."
       : "Saved. When the statement with this payment arrives, it will be matched automatically.";
+}
+
+function refundMessage(r: RefundResult, payment: PaymentMethod) {
+  if (r.linkedToBank) return "Matched to the refund already imported from your statement, so it's counted once.";
+  if (r.unsure)
+    return "Saved as money back. A bank row with the same amount might be this refund, but the match isn't certain, so both count. If it's the same money, delete the scanned refund in Activity.";
+  return payment === "cash"
+    ? "Saved as cash money back."
+    : "Saved as money back. When the statement with this refund arrives, it will be matched automatically.";
 }
 
 function Saved({ text, onDone }: { text: string; onDone: () => void }) {
@@ -737,15 +750,16 @@ function FiscalForm({
     setError("");
     try {
       if (refund) {
-        await addManual({
-          date: f.date,
-          amount: f.value,
+        const r = await saveRefund({
           merchant: f.merchant,
+          date: f.date,
+          total: f.value,
+          paymentMethod: f.payment,
           categoryId: f.categoryId,
-          paymentMethod: f.payment === "cash" ? "cash" : "card",
-          note: `Refund, fiscal receipt ${qr.receiptNumber}`,
+          categoryPicked: f.categoryPicked,
+          fiscalNumber: qr.receiptNumber,
         });
-        setResult("Saved as money back.");
+        setResult(refundMessage(r, f.payment));
       } else {
         const r = await saveReceipt({
           merchant: f.merchant,
