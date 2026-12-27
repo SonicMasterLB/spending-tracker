@@ -8,6 +8,7 @@ import { monthLabel, shortDate, today } from "../lib/dates";
 import { fmt, parseAmount, round2 } from "../lib/money";
 import { reconcile, rowAmount, transactionRows, type ExtractedStatement } from "../lib/reconcile";
 import { parseQr, readQrFromImage, type QrContent } from "../lib/qr";
+import { saveRefund } from "../lib/refunds";
 import { addManual, categoryForMerchant, findFiscalReceipt, saveReceipt, saveStatement } from "../lib/store";
 
 type Mode = "menu" | "statement" | "receipt" | "manual" | "qr";
@@ -737,13 +738,13 @@ function FiscalForm({
     setError("");
     try {
       if (refund) {
-        await addManual({
-          date: f.date,
-          amount: f.value,
+        await saveRefund({
           merchant: f.merchant,
+          date: f.date,
+          total: f.value,
+          paymentMethod: f.payment,
           categoryId: f.categoryId,
-          paymentMethod: f.payment === "cash" ? "cash" : "card",
-          note: `Refund, fiscal receipt ${qr.receiptNumber}`,
+          fiscalNumber: qr.receiptNumber,
         });
         setResult("Saved as money back.");
       } else {
