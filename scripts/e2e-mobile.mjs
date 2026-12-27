@@ -368,12 +368,15 @@ await step("QR code from the gallery", async () => {
   await page.getByRole("button", { name: "Cancel" }).click();
 });
 
-await step("Refund QR code, tapped twice", async () => {
-  // A made-up refund receipt: 500 RSD, today, QRTEST01-QRTEST01-2002. The
-  // phone's barcode reader is stood in for, so it doesn't need its own picture.
+/**
+ * Makes every picture hold a made-up refund receipt: 500 RSD, today,
+ * QRTEST01-QRTEST01-<counter>. It stands in for the phone's barcode reader, so
+ * each receipt doesn't need its own picture.
+ */
+async function picturesHoldRefund(counter) {
   const vl = Buffer.alloc(600);
   vl.write("\x03QRTEST01QRTEST01", 0, "latin1");
-  vl.writeUInt32LE(2002, 17);
+  vl.writeUInt32LE(counter, 17);
   vl.writeBigUInt64LE(5_000_000n, 25);
   vl.writeBigUInt64LE(BigInt(Date.now()), 33);
   vl[42] = 1;
@@ -382,11 +385,20 @@ await step("Refund QR code, tapped twice", async () => {
       detect = async () => [{ rawValue }];
     };
   }, `https://suf.purs.gov.rs/v/?vl=${encodeURIComponent(vl.toString("base64"))}`);
+}
+
+/** Picks a picture with one of the buttons on the Add screen. */
+async function pickPicture(button) {
+  await tab(page, "Add").click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: button }).click();
+  await (await chooser).setFiles(new URL("./fiscal-qr.png", import.meta.url).pathname);
+}
+
+await step("Refund QR code, tapped twice", async () => {
+  await picturesHoldRefund(2002);
   const pick = async () => {
-    await tab(page, "Add").click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("button", { name: /Scan a QR code from the gallery/ }).click();
-    await (await chooser).setFiles(new URL("./fiscal-qr.png", import.meta.url).pathname);
+    await pickPicture(/Scan a QR code from the gallery/);
     await page.getByRole("heading", { name: "Refund receipt" }).waitFor({ timeout: 15000 });
   };
   await pick();
@@ -408,6 +420,73 @@ await step("Refund QR code, tapped twice", async () => {
   await page.getByText(/You already saved this receipt/).waitFor();
   if (await page.getByRole("button", { name: "Save", exact: true }).isEnabled()) fail("Saving the same refund twice should be blocked");
   await page.getByRole("button", { name: "Cancel" }).click();
+  await page.evaluate(() => delete window.BarcodeDetector);
+});
+
+await step("Refund receipt read by Claude", async () => {
+  // A made-up key and answers: nothing is sent to Claude.
+  await page.evaluate(async () => {
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open("spending");
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const t = req.result.transaction(["settings"], "readwrite");
+        t.objectStore("settings").put({ key: "apiKey", value: "e2e-not-a-key" });
+        t.oncomplete = () => resolve(req.result.close());
+        t.onerror = () => reject(t.error);
+      };
+    });
+    const realFetch = window.fetch;
+    window.claude = { shop: "", calls: 0 };
+    window.fetch = async (input, init) => {
+      if (!String(input?.url ?? input).startsWith("https://api.anthropic.com/")) return realFetch(input, init);
+      window.claude.calls++;
+      const item = { name: "Majica", quantity: 1, unitPrice: 500, total: 500, categoryId: "shopping" };
+      const receipt = { isReceipt: true, merchant: window.claude.shop, date: null, total: 500, paymentMethod: "card", items: [item] };
+      const message = {
+        id: "msg_e2e",
+        type: "message",
+        role: "assistant",
+        model: "e2e",
+        content: [{ type: "text", text: JSON.stringify(receipt) }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      };
+      return new Response(JSON.stringify(message), { headers: { "content-type": "application/json" } });
+    };
+  });
+  const claudeReads = (shop) => page.evaluate((shop) => void (window.claude.shop = shop), shop);
+  const saveAndCheck = async (shop, how) => {
+    await page.getByRole("heading", { name: /^Check the/ }).waitFor({ timeout: 15000 });
+    await checkWidth(page, `Refund ${how}`);
+    await page.getByRole("button", { name: /^Save (receipt|refund)$/ }).click();
+    await page.getByRole("heading", { name: "Saved" }).waitFor();
+    await page.getByRole("button", { name: "See transactions" }).click();
+    const row = page.locator(".tx-list li", { hasText: shop }).first();
+    await row.waitFor();
+    const amount = row.locator(".num");
+    if (!(await amount.getAttribute("class"))?.includes("pos")) fail(`A 500 refund ${how} is saved as ${await amount.textContent()}, not as money back`);
+  };
+
+  await picturesHoldRefund(2003);
+  await claudeReads("Sport Vision");
+  await pickPicture(/Scan a QR code from the gallery/);
+  await page.getByRole("button", { name: /Let Claude read the shop and items/ }).click();
+  await saveAndCheck("Sport Vision", "read by Claude from the QR screen");
+
+  await picturesHoldRefund(2004);
+  await claudeReads("Planeta Sport");
+  await pickPicture(/Scan a receipt/);
+  await saveAndCheck("Planeta Sport", "photographed with Scan a receipt");
+
+  // The same photo again is refused before Claude is asked to read it.
+  const calls = await page.evaluate(() => window.claude.calls);
+  await pickPicture(/Scan a receipt/);
+  await page.getByText(/You already saved this receipt|Check the/).waitFor({ timeout: 15000 });
+  if (!(await page.getByText(/You already saved this receipt/).count())) fail("The same refund photographed twice should be refused");
+  if ((await page.evaluate(() => window.claude.calls)) !== calls) fail("A receipt that's already saved shouldn't be sent to Claude");
+  await page.getByRole("button", { name: /^(Back|Cancel)$/ }).click();
   await page.evaluate(() => delete window.BarcodeDetector);
 });
 
