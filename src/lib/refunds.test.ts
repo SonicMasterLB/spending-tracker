@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "../db";
 import { exportBackup, restoreBackup } from "./backup";
+import { buildSummary } from "./insights";
 import type { ExtractedStatement, StatementRow } from "./reconcile";
 import { sameShop } from "./matching";
 import { findFiscalReceipt, saveRefund, type RefundInput } from "./refunds";
@@ -161,6 +162,38 @@ describe("a card refund and its bank row", () => {
     // Two real refunds of 500.
     expect(await books()).toEqual({ rows: 3, spent: 2000 });
     expect((await moneyBack()).filter((t) => t.receiptId != null).map((t) => t.merchant)).toEqual(["Zara"]);
+  });
+});
+
+describe("a refund whose items were read from the receipt", () => {
+  const jacket = { name: "Jakna", quantity: 1, unitPrice: 500, total: 500, categoryId: "home" };
+  const read: RefundInput = { ...refund, categoryId: "home", items: [jacket] };
+
+  it.each(ORDERS)("counts once, in the category of what was returned ($order)", async ({ order }) => {
+    expect(await arrive(order, [read], november)).toEqual({ linked: 1, unsure: 0 });
+    expect(await books()).toEqual({ rows: 2, spent: 2500 });
+    expect((await moneyBack())[0]).toMatchObject({ source: "nlb", amount: 500, categoryId: "home" });
+    expect((await db.receipts.toArray())[0]).toMatchObject({ refund: true, fiscalNumber: FISCAL, items: [jacket] });
+  });
+
+  it("is known when the same receipt's QR code is scanned, and the other way round", async () => {
+    await saveRefund(read);
+    await expect(saveRefund(refund)).rejects.toThrow("already saved");
+    await Promise.all(db.tables.map((t) => t.clear()));
+    await saveRefund(refund);
+    await expect(saveRefund(read)).rejects.toThrow("already saved");
+    expect(await books()).toEqual({ rows: 1, spent: -500 });
+  });
+
+  it("keeps its photo", async () => {
+    await saveRefund(read, new Blob(["made up"], { type: "image/jpeg" }));
+    expect((await db.receipts.toArray())[0].image).toBeDefined();
+  });
+
+  it("isn't listed as something you buy", async () => {
+    await saveRefund(read);
+    const summary = buildSummary(await db.transactions.toArray(), await db.receipts.toArray(), "2026-11-30");
+    expect(summary.topReceiptItemsLast90Days).toEqual([]);
   });
 });
 
